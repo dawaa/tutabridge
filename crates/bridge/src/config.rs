@@ -18,6 +18,12 @@ pub struct Config {
     pub mcp_permission: McpPermission,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+    /// Address the MCP server binds to. Loopback by default; set to e.g.
+    /// `0.0.0.0` to reach the server from other hosts/containers. Anything
+    /// non-loopback exposes mailbox reads to the network, gated only by the
+    /// bearer token (`bridge_password`) — do this on trusted networks only.
+    #[serde(default = "default_mcp_bind")]
+    pub mcp_bind: String,
 }
 
 /// What a connected LLM may read over the MCP server. Strictly read-only — the
@@ -57,6 +63,10 @@ fn default_mcp_port() -> u16 {
     1944
 }
 
+fn default_mcp_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
 fn default_api_url() -> String {
     "https://app.tuta.com".to_string()
 }
@@ -72,6 +82,7 @@ impl Default for Config {
             sync_limit: default_sync_limit(),
             mcp_permission: McpPermission::default(),
             mcp_port: default_mcp_port(),
+            mcp_bind: default_mcp_bind(),
         }
     }
 }
@@ -220,6 +231,7 @@ smtp_port = 1025
             sync_limit: 500,
             mcp_permission: McpPermission::Full,
             mcp_port: 1944,
+            mcp_bind: "127.0.0.1".to_string(),
         };
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();

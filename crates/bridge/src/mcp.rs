@@ -58,6 +58,7 @@ struct McpState {
 /// Run the read-only MCP server until `shutdown` fires. A no-op (returns
 /// immediately) when the permission tier is `Disabled`.
 pub async fn serve(
+    bind: String,
     port: u16,
     store: Arc<MailStore>,
     local_store: Arc<LocalStore>,
@@ -80,8 +81,8 @@ pub async fn serve(
         .route("/mcp", post(handle_post).get(handle_get))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    info!("MCP server listening on http://127.0.0.1:{port}/mcp (read-only, tier={permission:?})");
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+    info!("MCP server listening on http://{bind}:{port}/mcp (read-only, tier={permission:?})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

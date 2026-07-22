@@ -209,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
     // select! below for exactly that reason: a disabled server returns Ok at
     // once and must not tear the bridge down.
     let mcp_handle = tokio::spawn(mcp::serve(
+        cfg.mcp_bind.clone(),
         cfg.mcp_port,
         store.clone(),
         local_store.clone(),
