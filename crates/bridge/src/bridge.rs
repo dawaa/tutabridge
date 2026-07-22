@@ -252,6 +252,7 @@ impl BridgeHandle {
         let sync_limit = config.sync_limit;
         let pw = config.bridge_password.clone();
         let mcp_port = config.mcp_port;
+        let mcp_bind = config.mcp_bind.clone();
         let mcp_permission = config.mcp_permission;
 
         // Build the realtime event bus and hydrate its catch-up state from
@@ -389,6 +390,7 @@ impl BridgeHandle {
             // safe to spawn. Kept out of the select! (a disabled server returns
             // immediately and must not trigger teardown).
             let mcp_handle = tokio::spawn(crate::mcp::serve(
+                mcp_bind.clone(),
                 mcp_port,
                 store.clone(),
                 local_store,
