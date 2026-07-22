@@ -1077,12 +1077,20 @@ const KEYRING_SERVICE: &str = "tutabridge";
 use std::sync::Mutex;
 static CREDENTIALS_CACHE: Mutex<Option<Option<tutasdk::login::Credentials>>> = Mutex::new(None);
 
+/// Optional file-backed credential store for hosts without an OS keyring
+/// (headless Linux / containers, where no Secret Service is running). When
+/// `TUTABRIDGE_CREDENTIALS_FILE` is set, the session is persisted to that
+/// path (created 0600 on Unix) instead of the keyring.
+fn credentials_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("TUTABRIDGE_CREDENTIALS_FILE").map(Into::into)
+}
+
 pub fn has_saved_session(email: &str) -> bool {
     load_credentials(email).is_some()
 }
 
-fn save_credentials(email: &str, creds: &tutasdk::login::Credentials) {
-    let data = serde_json::json!({
+fn serialize_credentials(creds: &tutasdk::login::Credentials) -> String {
+    serde_json::json!({
         "login": creds.login,
         "user_id": creds.user_id.0,
         "access_token": creds.access_token,
@@ -1094,38 +1102,12 @@ fn save_credentials(email: &str, creds: &tutasdk::login::Credentials) {
             tutasdk::login::CredentialType::Internal => "Internal",
             tutasdk::login::CredentialType::External => "External",
         },
-    });
-
-    match keyring::Entry::new(KEYRING_SERVICE, email) {
-        Ok(entry) => {
-            if let Err(e) = entry.set_password(&data.to_string()) {
-                log::warn!("Failed to save session to keychain: {e}");
-            } else {
-                log::info!("Session saved to keychain");
-            }
-        }
-        Err(e) => log::warn!("Failed to create keychain entry: {e}"),
-    }
-    *CREDENTIALS_CACHE.lock().unwrap() = Some(Some(creds.clone()));
+    })
+    .to_string()
 }
 
-fn load_credentials(email: &str) -> Option<tutasdk::login::Credentials> {
-    let mut cache = CREDENTIALS_CACHE.lock().unwrap();
-    if let Some(cached) = cache.as_ref() {
-        return cached.clone();
-    }
-
-    let result = load_credentials_from_keyring(email);
-    *cache = Some(result.clone());
-    result
-}
-
-fn load_credentials_from_keyring(email: &str) -> Option<tutasdk::login::Credentials> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, email).ok()?;
-
-    let json_str = entry.get_password().ok()?;
-
-    let v: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+fn parse_credentials(json_str: &str) -> Option<tutasdk::login::Credentials> {
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
     Some(tutasdk::login::Credentials {
         login: v["login"].as_str()?.to_string(),
         user_id: tutasdk::GeneratedId(v["user_id"].as_str()?.to_string()),
@@ -1142,8 +1124,76 @@ fn load_credentials_from_keyring(email: &str) -> Option<tutasdk::login::Credenti
     })
 }
 
+fn save_credentials(email: &str, creds: &tutasdk::login::Credentials) {
+    let data = serialize_credentials(creds);
+
+    if let Some(path) = credentials_file() {
+        if let Err(e) = write_credentials_file(&path, &data) {
+            log::warn!("Failed to save session to {}: {e}", path.display());
+        } else {
+            log::info!("Session saved to {}", path.display());
+        }
+    } else {
+        match keyring::Entry::new(KEYRING_SERVICE, email) {
+            Ok(entry) => {
+                if let Err(e) = entry.set_password(&data) {
+                    log::warn!("Failed to save session to keychain: {e}");
+                } else {
+                    log::info!("Session saved to keychain");
+                }
+            }
+            Err(e) => log::warn!("Failed to create keychain entry: {e}"),
+        }
+    }
+    *CREDENTIALS_CACHE.lock().unwrap() = Some(Some(creds.clone()));
+}
+
+fn write_credentials_file(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data.as_bytes())
+}
+
+fn load_credentials(email: &str) -> Option<tutasdk::login::Credentials> {
+    let mut cache = CREDENTIALS_CACHE.lock().unwrap();
+    if let Some(cached) = cache.as_ref() {
+        return cached.clone();
+    }
+
+    let result = if let Some(path) = credentials_file() {
+        std::fs::read_to_string(&path)
+            .ok()
+            .as_deref()
+            .and_then(parse_credentials)
+    } else {
+        load_credentials_from_keyring(email)
+    };
+    *cache = Some(result.clone());
+    result
+}
+
+fn load_credentials_from_keyring(email: &str) -> Option<tutasdk::login::Credentials> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, email).ok()?;
+
+    let json_str = entry.get_password().ok()?;
+
+    parse_credentials(&json_str)
+}
+
 fn delete_credentials(email: &str) {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, email) {
+    if let Some(path) = credentials_file() {
+        let _ = std::fs::remove_file(path);
+    } else if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, email) {
         let _ = entry.delete_credential();
     }
     *CREDENTIALS_CACHE.lock().unwrap() = None;
