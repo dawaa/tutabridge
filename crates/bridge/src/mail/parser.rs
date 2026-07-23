@@ -22,6 +22,10 @@ pub struct ParsedMessage {
     /// path logs a warning instead, rather than losing the submitter's intent
     /// in silence. Kept so that warning can name the addresses, and so the
     /// field is ready if Tuta ever carries it.
+    ///
+    /// `forward::build_forward` also reads it, to carry an incoming mail's
+    /// Reply-To onto the forwarded copy — same caveat, the field does not
+    /// survive the send.
     pub reply_to: Vec<(String, String)>,
     pub subject: String,
     pub body_html: String,
@@ -577,6 +581,19 @@ mod tests {
         assert_eq!(msg.to[0].1, "bob@example.com");
         assert_eq!(msg.subject, "Hello");
         assert_eq!(msg.body_html, "<p>Hi Bob</p>");
+    }
+
+    #[test]
+    fn reply_to_header_is_parsed_and_defaults_empty() {
+        let raw = "From: a@x.com\r\nTo: b@y.com\r\nReply-To: Orig <orig@z.com>\r\nSubject: t\r\n\r\nbody";
+        let msg = parse_rfc2822(raw);
+        assert_eq!(
+            msg.reply_to,
+            vec![("Orig".to_string(), "orig@z.com".to_string())]
+        );
+
+        let raw = "From: a@x.com\r\nTo: b@y.com\r\nSubject: t\r\n\r\nbody";
+        assert!(parse_rfc2822(raw).reply_to.is_empty());
     }
 
     #[test]

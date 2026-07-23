@@ -659,6 +659,24 @@ async fn tool_get_message(state: &McpState, args: &Value) -> Result<String, Stri
         obj["body_note"] = json!("Body withheld: MCP permission is 'metadata' (headers only).");
     }
 
+    // Reply-To, when the mail carries one. Header-level metadata (allowed at
+    // every tier); read from the cached rendering, which is built from the
+    // mail's stored details — so this shows what the server persisted, not
+    // what any wire copy contained.
+    if let Some(entry) = state.store.get_body(id).await {
+        let reply_to = crate::mail::parse_rfc2822(&entry.rfc2822).reply_to;
+        if !reply_to.is_empty() {
+            obj["reply_to"] = json!(reply_to
+                .iter()
+                .map(|(name, addr)| if name.is_empty() {
+                    addr.clone()
+                } else {
+                    format!("{name} <{addr}>")
+                })
+                .collect::<Vec<String>>());
+        }
+    }
+
     Ok(pretty(&obj))
 }
 

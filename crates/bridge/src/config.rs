@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -28,6 +29,55 @@ pub struct Config {
     /// each operation must be enabled individually (`[mcp_write]` table).
     #[serde(default)]
     pub mcp_write: McpWrite,
+    /// Alias→target forwarding (`[forwarding]` table): new inbound mail
+    /// addressed to an alias key is re-sent to its target address, From =
+    /// the alias, Reply-To = the original sender. Config-file only — no MCP
+    /// tool can create, edit, or trigger a forward. A mapping applies only
+    /// to mail received after it was first configured, never retroactively.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub forwarding: HashMap<String, String>,
+}
+
+/// Validate the `[forwarding]` table and normalize every address to
+/// lowercase. Returns the normalized map, or a description of the first
+/// problem. Refused outright: malformed addresses, an alias mapped to
+/// itself, two keys that collide after lowercasing, and a target that is
+/// itself a forwarded alias (mail would bounce between the two mappings
+/// forever — the internal loop case; external loops are rate-limited at
+/// runtime instead, since we cannot see a remote mailbox's rules).
+pub fn validate_forwarding(
+    map: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    fn plausible(addr: &str) -> bool {
+        matches!(addr.split_once('@'), Some((l, d)) if !l.is_empty() && d.contains('.'))
+    }
+    let mut out = HashMap::with_capacity(map.len());
+    for (alias, target) in map {
+        let a = alias.trim().to_ascii_lowercase();
+        let t = target.trim().to_ascii_lowercase();
+        if !plausible(&a) {
+            return Err(format!("forwarding alias {alias:?} is not a mail address"));
+        }
+        if !plausible(&t) {
+            return Err(format!(
+                "forwarding target {target:?} (for alias {a}) is not a mail address"
+            ));
+        }
+        if a == t {
+            return Err(format!("forwarding alias {a} maps to itself"));
+        }
+        if out.insert(a.clone(), t).is_some() {
+            return Err(format!("forwarding alias {a} is configured twice"));
+        }
+    }
+    for (alias, target) in &out {
+        if out.contains_key(target.as_str()) {
+            return Err(format!(
+                "forwarding target {target} (for alias {alias}) is itself a forwarded alias — cycle refused"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Which mutating MCP tools are unlocked. Each flag gates one operation class
@@ -134,6 +184,7 @@ impl Default for Config {
             mcp_port: default_mcp_port(),
             mcp_bind: default_mcp_bind(),
             mcp_write: McpWrite::default(),
+            forwarding: HashMap::new(),
         }
     }
 }
@@ -290,6 +341,10 @@ smtp_port = 1025
                 apply_label: true,
                 ..Default::default()
             },
+            forwarding: HashMap::from([(
+                "svc@thelad.example".to_string(),
+                "target@example.com".to_string(),
+            )]),
         };
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();
@@ -410,6 +465,69 @@ inbox_rules = true
             assert!(flags.any_enabled());
         }
         assert!(!McpWrite::default().any_enabled());
+    }
+
+    #[test]
+    fn test_forwarding_defaults_empty_and_parses() {
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert!(cfg.forwarding.is_empty());
+
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+
+[forwarding]
+"svc@thelad.example" = "me@example.com"
+"other@thelad.example" = "me@example.com"
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert_eq!(cfg.forwarding.len(), 2);
+        assert_eq!(
+            cfg.forwarding["svc@thelad.example"],
+            "me@example.com".to_string()
+        );
+    }
+
+    #[test]
+    fn test_validate_forwarding_normalizes_case() {
+        let map = HashMap::from([(
+            "Svc@Thelad.example".to_string(),
+            "Me@Example.COM".to_string(),
+        )]);
+        let out = validate_forwarding(&map).unwrap();
+        assert_eq!(out["svc@thelad.example"], "me@example.com");
+    }
+
+    #[test]
+    fn test_validate_forwarding_refusals() {
+        // Not an address.
+        for bad in ["nodomain", "@x.com", "a@nodot"] {
+            let map = HashMap::from([(bad.to_string(), "me@example.com".to_string())]);
+            assert!(validate_forwarding(&map).is_err(), "alias {bad:?}");
+            let map = HashMap::from([("a@b.example".to_string(), bad.to_string())]);
+            assert!(validate_forwarding(&map).is_err(), "target {bad:?}");
+        }
+        // Self-map (also case-insensitively).
+        let map = HashMap::from([("a@b.example".to_string(), "A@B.example".to_string())]);
+        assert!(validate_forwarding(&map).is_err());
+        // Two keys colliding after lowercasing.
+        let map = HashMap::from([
+            ("a@b.example".to_string(), "x@y.example".to_string()),
+            ("A@b.example".to_string(), "z@y.example".to_string()),
+        ]);
+        assert!(validate_forwarding(&map).is_err());
+        // Target that is itself a forwarded alias — internal cycle.
+        let map = HashMap::from([
+            ("a@b.example".to_string(), "c@d.example".to_string()),
+            ("c@d.example".to_string(), "e@f.example".to_string()),
+        ]);
+        assert!(validate_forwarding(&map).is_err());
     }
 
     #[test]

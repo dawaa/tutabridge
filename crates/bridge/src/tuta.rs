@@ -168,6 +168,10 @@ pub trait MailBackend: Send + Sync {
         mail_ids: Vec<IdTupleGenerated>,
         target: &FolderInfo,
     ) -> Result<(), String>;
+    /// Send `msg`. The sender address is the one `msg.from_address` carries,
+    /// when the account is entitled to it — see `resolve_sender`. Forwarding
+    /// relies on that: `forward::build_forward` stamps the alias the mail
+    /// arrived on as `from_address` and needs no separate entry point.
     async fn send_mail(&self, msg: &ParsedMessage) -> Result<(), String>;
 
     // Label operations. Defaulted to "unsupported" so that test doubles that
@@ -2312,6 +2316,14 @@ mod send_tests {
     fn draft_data_keeps_non_empty_sender_name() {
         let d = build_draft_data(&sample_msg(), "me@tuta.io", vec![]);
         assert_eq!(d.senderName, "Me");
+    }
+
+    #[test]
+    fn draft_data_stamps_the_given_sender_address() {
+        // The forwarder sends *as the alias*; the sender param must land in
+        // senderMailAddress verbatim rather than any hardcoded primary.
+        let d = build_draft_data(&sample_msg(), "alias@custom.example", vec![]);
+        assert_eq!(d.senderMailAddress, "alias@custom.example");
     }
 
     #[test]

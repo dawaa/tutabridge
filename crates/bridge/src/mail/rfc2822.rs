@@ -43,6 +43,15 @@ pub fn mail_to_rfc2822(
         if !cc_addrs.is_empty() {
             msg.push_str(&format!("Cc: {}\r\n", cc_addrs.join(", ")));
         }
+
+        let reply_to_addrs: Vec<String> = details
+            .replyTos
+            .iter()
+            .map(|r| format_name_address(&r.name, &r.address))
+            .collect();
+        if !reply_to_addrs.is_empty() {
+            msg.push_str(&format!("Reply-To: {}\r\n", reply_to_addrs.join(", ")));
+        }
     } else if let Some(ref first) = mail.firstRecipient {
         msg.push_str(&format!("To: {}\r\n", format_address(first)));
     }
@@ -242,10 +251,16 @@ pub(crate) fn html_to_text(html: &str) -> String {
 }
 
 pub(crate) fn format_address(addr: &MailAddress) -> String {
-    if addr.name.is_empty() {
-        addr.address.clone()
+    format_name_address(&addr.name, &addr.address)
+}
+
+/// Same formatting for entity types that carry name/address as bare fields
+/// (`EncryptedMailAddress` in `MailDetails.replyTos` has no `MailAddress`).
+fn format_name_address(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        address.to_string()
     } else {
-        format!("{} <{}>", encode_header_value(&addr.name), addr.address)
+        format!("{} <{}>", encode_header_value(name), address)
     }
 }
 
@@ -744,7 +759,14 @@ mod tests {
             _id: None,
             sentDate: DateTime::from_millis(0),
             authStatus: 0,
-            replyTos: vec![],
+            replyTos: vec![
+                tutasdk::entities::generated::tutanota::EncryptedMailAddress {
+                    _id: None,
+                    name: "List".to_string(),
+                    address: "list-reply@example.com".to_string(),
+                    _errors: Default::default(),
+                },
+            ],
             recipients: Recipients {
                 _id: None,
                 toRecipients: vec![
@@ -786,6 +808,9 @@ mod tests {
         assert!(rfc.contains("From: sender@tuta.com\r\n"));
         assert!(rfc.contains("To: Bob <bob@example.com>, charlie@example.com\r\n"));
         assert!(rfc.contains("Cc: Dave <dave@example.com>\r\n"));
+        // Received mail's Reply-To is emitted over IMAP: Tuta stores it on
+        // incoming mail, and a reply from the client has to reach it.
+        assert!(rfc.contains("Reply-To: List <list-reply@example.com>\r\n"));
         // multipart/alternative with text/plain BEFORE text/html
         assert!(rfc.contains(
             "Content-Type: multipart/alternative; boundary=\"=_TutaBridgeAlt_list2_elem2\"\r\n"

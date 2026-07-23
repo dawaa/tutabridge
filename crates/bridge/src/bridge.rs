@@ -255,6 +255,16 @@ impl BridgeHandle {
         let mcp_bind = config.mcp_bind.clone();
         let mcp_permission = config.mcp_permission;
         let mcp_write = config.mcp_write;
+        // A bad [forwarding] table disables forwarding loudly but must not
+        // take the whole bridge down with it — IMAP/SMTP/MCP keep running.
+        let forwarding = match config::validate_forwarding(&config.forwarding) {
+            Ok(map) => map,
+            Err(e) => {
+                self.emit_log(&format!("Forwarding DISABLED — bad [forwarding] config: {e}"));
+                Default::default()
+            }
+        };
+        let forward_email = config.email.clone();
 
         // Build the realtime event bus and hydrate its catch-up state from
         // disk so the next reconnect resumes from the last processed batch.
@@ -387,6 +397,17 @@ impl BridgeHandle {
                 imap_tls,
                 pw.clone(),
             ));
+            // Forwarding sweeper — returns immediately when no mapping is
+            // configured, so always safe to spawn (and, like MCP, kept out
+            // of the select!).
+            let forward_handle = tokio::spawn(crate::forward::run_forwarder(
+                store.clone(),
+                local_store.clone(),
+                backend.clone(),
+                forward_email,
+                forwarding,
+                shutdown_sync_rx.clone(),
+            ));
             // MCP server — no-op when the tier is Disabled, so always safe to
             // spawn. Kept out of the select! (a disabled server returns
             // immediately and must not trigger teardown).
@@ -427,6 +448,7 @@ impl BridgeHandle {
             syncer_handle.abort();
             bus_handle.abort();
             handler_handle.abort();
+            forward_handle.abort();
             imap_handle.abort();
             mcp_handle.abort();
             smtp_handle.abort();
@@ -438,6 +460,9 @@ impl BridgeHandle {
             }
             if !handler_handle.is_finished() {
                 let _ = handler_handle.await;
+            }
+            if !forward_handle.is_finished() {
+                let _ = forward_handle.await;
             }
             if !imap_handle.is_finished() {
                 let _ = imap_handle.await;

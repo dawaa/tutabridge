@@ -1,8 +1,8 @@
 use log::{info, warn};
 use std::sync::Arc;
 use tutabridge_core::{
-    backup, bridge as bridge_helpers, config, event_handler, imap, mcp, smtp, store::LocalStore,
-    sync, tls, tuta,
+    backup, bridge as bridge_helpers, config, event_handler, forward, imap, mcp, smtp,
+    store::LocalStore, sync, tls, tuta,
 };
 
 #[tokio::main]
@@ -219,6 +219,24 @@ async fn main() -> anyhow::Result<()> {
         imap_tls,
         pw.clone(),
     ));
+    // Forwarding sweeper — returns immediately when no mapping is configured,
+    // so always safe to spawn. A bad [forwarding] table disables forwarding
+    // loudly but must not take the bridge down with it.
+    let forwarding = match config::validate_forwarding(&cfg.forwarding) {
+        Ok(map) => map,
+        Err(e) => {
+            warn!("Forwarding DISABLED — bad [forwarding] config: {e}");
+            Default::default()
+        }
+    };
+    let forward_handle = tokio::spawn(forward::run_forwarder(
+        store.clone(),
+        local_store.clone(),
+        backend.clone(),
+        cfg.email.clone(),
+        forwarding,
+        shutdown_rx.clone(),
+    ));
     // MCP server — a no-op (returns immediately) when the permission tier is
     // Disabled, so it's always safe to spawn. Not awaited in the select!
     // below for exactly that reason: a disabled server returns Ok at once and
@@ -256,6 +274,7 @@ async fn main() -> anyhow::Result<()> {
             syncer_handle.abort();
             bus_handle.abort();
             handler_handle.abort();
+            forward_handle.abort();
             mcp_handle.abort();
             Ok(())
         }

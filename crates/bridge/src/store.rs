@@ -77,10 +77,23 @@ impl LocalStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
 
         // Migrate: if the stored schema version differs, drop the cache tables.
+        // `forwarded` is deliberately created here, with `store_meta`, OUTSIDE
+        // the version-gated drop below and outside `reset()`: it is not cache
+        // but a record of outbound sends already performed — wiping it would
+        // make every recent alias mail look never-forwarded and re-send it.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS store_meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS forwarded (
+                element_id    TEXT NOT NULL,
+                alias         TEXT NOT NULL,
+                target        TEXT NOT NULL,
+                status        TEXT NOT NULL,
+                error         TEXT,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (element_id, alias)
             );",
         )?;
         let version: Option<String> = conn
@@ -175,6 +188,70 @@ impl LocalStore {
             [key, value],
         )?;
         Ok(())
+    }
+
+    /// Record that a forward for `(element_id, alias)` is about to be
+    /// attempted. Written BEFORE the send so a crash mid-send can never
+    /// produce a duplicate: an interrupted attempt surfaces as `pending` on
+    /// the next boot and is settled as failed, not resent.
+    pub fn record_forward_pending(
+        &self,
+        element_id: &str,
+        alias: &str,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO forwarded(element_id, alias, target, status, error, created_at_ms)
+             VALUES (?1, ?2, ?3, 'pending', NULL, ?4)",
+            rusqlite::params![element_id, alias, target, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Settle a recorded attempt as `sent` or `failed`.
+    pub fn set_forward_status(
+        &self,
+        element_id: &str,
+        alias: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE forwarded SET status = ?3, error = ?4
+             WHERE element_id = ?1 AND alias = ?2",
+            rusqlite::params![element_id, alias, status, error],
+        )?;
+        Ok(())
+    }
+
+    /// Every `(element_id, alias)` pair ever attempted, regardless of
+    /// outcome — the forwarder's dedup set. A `failed` row blocks re-sending
+    /// on purpose: retries happen inline at send time, never across sweeps.
+    pub fn load_forwarded_keys(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT element_id, alias FROM forwarded")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Mark every `pending` row as failed. Runs at forwarder startup: a
+    /// pending row means a previous run died mid-send and we cannot know
+    /// whether the mail went out — a duplicate outbound is worse than a mail
+    /// that stays put, so these are never resent. Returns how many were
+    /// settled.
+    pub fn settle_interrupted_forwards(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE forwarded SET status = 'failed', error = 'interrupted by restart'
+             WHERE status = 'pending'",
+            [],
+        )?;
+        Ok(n)
     }
 
     pub fn reset(&self) -> Result<(), StoreError> {
@@ -894,5 +971,55 @@ mod tests {
 
         store.mark_has_details("det").unwrap();
         assert!(store.load_folder_metadata("inbox").unwrap()[0].has_details);
+    }
+
+    #[test]
+    fn test_forwarded_record_and_settle() {
+        let store = open_memory_store();
+        assert!(store.load_forwarded_keys().unwrap().is_empty());
+
+        store
+            .record_forward_pending("m1", "svc@x.example", "t@y.example", 1000)
+            .unwrap();
+        store
+            .record_forward_pending("m2", "svc@x.example", "t@y.example", 2000)
+            .unwrap();
+        // Same (element_id, alias) twice violates the primary key.
+        assert!(store
+            .record_forward_pending("m1", "svc@x.example", "t@y.example", 3000)
+            .is_err());
+
+        store
+            .set_forward_status("m1", "svc@x.example", "sent", None)
+            .unwrap();
+        // m2 stays pending → settled as failed at next startup, not resent.
+        assert_eq!(store.settle_interrupted_forwards().unwrap(), 1);
+        assert_eq!(store.settle_interrupted_forwards().unwrap(), 0);
+
+        // Both keys block re-forwarding regardless of outcome.
+        let mut keys = store.load_forwarded_keys().unwrap();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("m1".to_string(), "svc@x.example".to_string()),
+                ("m2".to_string(), "svc@x.example".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_forwarded_survives_reset() {
+        // `reset()` wipes the mail cache; the forward history is a record of
+        // sends already performed and must survive, or a reset would re-send.
+        let store = open_memory_store();
+        store
+            .record_forward_pending("m1", "svc@x.example", "t@y.example", 1000)
+            .unwrap();
+        store
+            .set_forward_status("m1", "svc@x.example", "sent", None)
+            .unwrap();
+        store.reset().unwrap();
+        assert_eq!(store.load_forwarded_keys().unwrap().len(), 1);
     }
 }

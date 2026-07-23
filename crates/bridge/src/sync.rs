@@ -1063,7 +1063,7 @@ fn is_transient_attachment_error(err: &str) -> bool {
         || err.contains("still not decryptable")
 }
 
-async fn retry<F, Fut, T>(mut f: F) -> Result<T, String>
+pub(crate) async fn retry<F, Fut, T>(mut f: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
