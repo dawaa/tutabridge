@@ -219,10 +219,10 @@ async fn main() -> anyhow::Result<()> {
         imap_tls,
         pw.clone(),
     ));
-    // Read-only MCP server — a no-op (returns immediately) when the permission
-    // tier is Disabled, so it's always safe to spawn. Not awaited in the
-    // select! below for exactly that reason: a disabled server returns Ok at
-    // once and must not tear the bridge down.
+    // MCP server — a no-op (returns immediately) when the permission tier is
+    // Disabled, so it's always safe to spawn. Not awaited in the select!
+    // below for exactly that reason: a disabled server returns Ok at once and
+    // must not tear the bridge down.
     let mcp_handle = tokio::spawn(mcp::serve(
         cfg.mcp_bind.clone(),
         cfg.mcp_port,
@@ -231,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         backend.clone(),
         pw.clone(),
         cfg.mcp_permission,
+        cfg.mcp_write,
         shutdown_rx.clone(),
     ));
     let smtp_handle = tokio::spawn(smtp::serve(cfg.smtp_port, backend.clone(), smtp_tls, pw));

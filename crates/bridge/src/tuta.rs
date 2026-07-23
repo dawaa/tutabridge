@@ -11,12 +11,15 @@ use tutasdk::blobs::blob_facade::FileData;
 use tutasdk::crypto_entity_client::CryptoEntityClient;
 use tutasdk::entities::generated::sys::BlobReferenceTokenWrapper;
 use tutasdk::entities::generated::tutanota::{
-    AttachmentKeyData, ConversationEntry, DraftAttachment, DraftCreateData, DraftData,
-    DraftRecipient, Mail, MailBox, MailDetails, MailDetailsBlob, MailSetEntry, NewDraftAttachment,
-    SendDraftData, SendDraftParameters, TutanotaFile,
+    ApplyLabelServicePostIn, AttachmentKeyData, ConversationEntry, DraftAttachment,
+    DraftCreateData, DraftData, DraftRecipient, Mail, MailBox, MailDetails, MailDetailsBlob,
+    MailSet, MailSetEntry, ManageLabelServiceLabelData, ManageLabelServicePostIn,
+    NewDraftAttachment, SendDraftData, SendDraftParameters, TutanotaFile,
 };
 use tutasdk::folder_system::{FolderSystem, MailSetKind};
-use tutasdk::services::generated::tutanota::{DraftService, SendDraftService};
+use tutasdk::services::generated::tutanota::{
+    ApplyLabelService, DraftService, ManageLabelService, SendDraftService,
+};
 use tutasdk::services::ExtraServiceParams;
 use tutasdk::tutanota_constants::ArchiveDataType;
 use tutasdk::{ApiCallError, CustomId, IdTupleGenerated, ListLoadDirection, LoggedInSdk, Sdk};
@@ -45,6 +48,30 @@ pub struct FolderInfo {
 
 /// IMAP hierarchy delimiter used to build nested folder paths.
 pub const IMAP_DELIMITER: char = '/';
+
+/// A label (a `MailSet` of kind `Label`). Labels live in the same mailbox
+/// `MailSet` list as folders but are not part of the folder hierarchy — a mail
+/// keeps its folder and can carry any number of labels on top.
+#[derive(Clone, Debug)]
+pub struct LabelInfo {
+    /// `MailSet` element id.
+    pub id: String,
+    /// `MailSet` list id — with `id` it forms the label's `IdTuple`, which is
+    /// what `ApplyLabelService` wants in `addedLabels`/`removedLabels`.
+    pub list_id: String,
+    pub name: String,
+    /// Display color, `#rrggbb`. Absent on labels created without one.
+    pub color: Option<String>,
+}
+
+impl LabelInfo {
+    pub fn id_tuple(&self) -> IdTupleGenerated {
+        IdTupleGenerated {
+            list_id: tutasdk::GeneratedId(self.list_id.clone()),
+            element_id: tutasdk::GeneratedId(self.id.clone()),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 pub trait MailBackend: Send + Sync {
@@ -97,6 +124,38 @@ pub trait MailBackend: Send + Sync {
         target: &FolderInfo,
     ) -> Result<(), String>;
     async fn send_mail(&self, msg: &ParsedMessage) -> Result<(), String>;
+
+    // Label operations. Defaulted to "unsupported" so that test doubles that
+    // don't care about labels need not implement them.
+
+    /// Enumerate the mailbox's labels (`MailSet`s of kind `Label` — invisible
+    /// to `list_folders`, which only walks the folder hierarchy).
+    async fn list_labels(&self) -> Result<Vec<LabelInfo>, String> {
+        Err("labels not supported by this backend".to_string())
+    }
+    /// Attach `added` and detach `removed` labels on `mail_ids`, all in one
+    /// server call. Labels must already exist; mails keep their folder.
+    async fn apply_labels(
+        &self,
+        _mail_ids: Vec<IdTupleGenerated>,
+        _added: Vec<IdTupleGenerated>,
+        _removed: Vec<IdTupleGenerated>,
+    ) -> Result<(), String> {
+        Err("labels not supported by this backend".to_string())
+    }
+    /// Create a new label. `color` is `#rrggbb`.
+    async fn create_label(&self, _name: &str, _color: &str) -> Result<(), String> {
+        Err("labels not supported by this backend".to_string())
+    }
+    /// Rename and/or recolor an existing label. `None` keeps the current value.
+    async fn update_label(
+        &self,
+        _label: IdTupleGenerated,
+        _name: Option<&str>,
+        _color: Option<&str>,
+    ) -> Result<(), String> {
+        Err("labels not supported by this backend".to_string())
+    }
 }
 
 /// Canonical IMAP name for a system folder, or `None` for custom/unsupported.
@@ -206,6 +265,36 @@ impl TutaSession {
             .mail_facade()
             .load_folders_for_mailbox(mailbox)
             .await
+    }
+
+    /// Load the raw `MailSet` list (folders AND labels). `FolderSystem` drops
+    /// label sets, so label enumeration has to read the list directly. Same
+    /// loadAll paging as the SDK's `load_folders_for_mailbox`.
+    pub async fn load_all_mail_sets(
+        &self,
+        mailbox: &MailBox,
+    ) -> Result<Vec<MailSet>, ApiCallError> {
+        const PAGE_SIZE: usize = 100;
+        let list_id = &mailbox.mailSets.mailSets;
+        let mut sets: Vec<MailSet> = Vec::new();
+        let mut start = tutasdk::GeneratedId::min_id();
+        loop {
+            let page: Vec<MailSet> = self
+                .crypto_client()
+                .load_range(list_id, &start, PAGE_SIZE, ListLoadDirection::ASC)
+                .await?;
+            let full_page = page.len() == PAGE_SIZE;
+            let next_start = page
+                .last()
+                .and_then(|s| s._id.as_ref())
+                .map(|id| id.element_id.clone());
+            sets.extend(page);
+            match next_start {
+                Some(id) if full_page => start = id,
+                _ => break,
+            }
+        }
+        Ok(sets)
     }
 
     pub fn user_id(&self) -> Option<String> {
@@ -1134,6 +1223,121 @@ impl MailBackend for TutaSession {
 
     async fn send_mail(&self, msg: &ParsedMessage) -> Result<(), String> {
         self.send_mail_impl(msg).await.map_err(|e| format!("{e}"))
+    }
+
+    async fn list_labels(&self) -> Result<Vec<LabelInfo>, String> {
+        let mailbox = self.load_mailbox().await.map_err(|e| format!("{e}"))?;
+        let sets = self
+            .load_all_mail_sets(&mailbox)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        Ok(sets
+            .into_iter()
+            .filter(|s| s.mail_set_kind() == MailSetKind::Label)
+            .filter_map(|s| {
+                let id = s._id.as_ref()?;
+                Some(LabelInfo {
+                    id: id.element_id.to_string(),
+                    list_id: id.list_id.to_string(),
+                    name: s.name.clone(),
+                    color: s.color.clone(),
+                })
+            })
+            .collect())
+    }
+
+    async fn apply_labels(
+        &self,
+        mail_ids: Vec<IdTupleGenerated>,
+        added: Vec<IdTupleGenerated>,
+        removed: Vec<IdTupleGenerated>,
+    ) -> Result<(), String> {
+        let data = ApplyLabelServicePostIn {
+            _format: 0,
+            mails: mail_ids,
+            addedLabels: added,
+            removedLabels: removed,
+        };
+        self.logged_in
+            .get_service_executor()
+            .post::<ApplyLabelService>(data, ExtraServiceParams::default())
+            .await
+            .map_err(|e| format!("ApplyLabelService failed: {e}"))
+    }
+
+    async fn create_label(&self, name: &str, color: &str) -> Result<(), String> {
+        // Same key dance as draft creation: a fresh session key for the new
+        // entity, encrypted for the mail group, handed to the service both
+        // encrypted (in the payload) and in plaintext (ExtraServiceParams) so
+        // the executor can encrypt the label data fields.
+        let randomizer = RandomizerFacade::from_core(rand_core::OsRng);
+        let session_key: GenericAesKey = Aes256Key::generate(&randomizer).into();
+
+        let mail_group_id = self
+            .logged_in
+            .mail_facade()
+            .get_group_id_for_mail_address(&self.email)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let group_key = self
+            .logged_in
+            .get_current_sym_group_key(&mail_group_id)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let owner_enc_session_key = group_key
+            .object
+            .encrypt_key(&session_key, Iv::generate(&randomizer));
+
+        let data = ManageLabelServicePostIn {
+            _format: 0,
+            ownerEncSessionKey: owner_enc_session_key,
+            ownerKeyVersion: group_key.version as i64,
+            ownerGroup: mail_group_id,
+            data: ManageLabelServiceLabelData {
+                _id: None,
+                name: name.to_string(),
+                color: color.to_string(),
+                _errors: Default::default(),
+            },
+            _errors: Default::default(),
+        };
+        self.logged_in
+            .get_service_executor()
+            .post::<ManageLabelService>(
+                data,
+                ExtraServiceParams {
+                    session_key: Some(session_key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("ManageLabelService failed: {e}"))
+    }
+
+    async fn update_label(
+        &self,
+        label: IdTupleGenerated,
+        name: Option<&str>,
+        color: Option<&str>,
+    ) -> Result<(), String> {
+        let mut set: MailSet = self
+            .crypto_client()
+            .load::<MailSet, _>(&label)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        if set.mail_set_kind() != MailSetKind::Label {
+            return Err(format!("MailSet {} is a folder, not a label", set.name));
+        }
+        if let Some(n) = name {
+            set.name = n.to_string();
+        }
+        if let Some(c) = color {
+            set.color = Some(c.to_string());
+        }
+        self.crypto_client()
+            .update_instance(set)
+            .await
+            .map_err(|e| format!("{e}"))
     }
 }
 

@@ -12,7 +12,7 @@ pub struct Config {
     pub bridge_password: Option<String>,
     #[serde(default = "default_sync_limit")]
     pub sync_limit: usize,
-    /// Read-only MCP server permission. `Disabled` (the default) means the
+    /// MCP server read permission. `Disabled` (the default) means the
     /// server isn't started at all.
     #[serde(default)]
     pub mcp_permission: McpPermission,
@@ -24,11 +24,45 @@ pub struct Config {
     /// bearer token (`bridge_password`) — do this on trusted networks only.
     #[serde(default = "default_mcp_bind")]
     pub mcp_bind: String,
+    /// Per-operation opt-ins for MCP write tools. Everything defaults to off;
+    /// each operation must be enabled individually (`[mcp_write]` table).
+    #[serde(default)]
+    pub mcp_write: McpWrite,
 }
 
-/// What a connected LLM may read over the MCP server. Strictly read-only — the
-/// server never exposes a tool that sends, moves, deletes or otherwise mutates
-/// mail. The tiers differ only in how much they let a client *read*.
+/// Which mutating MCP tools are unlocked. Each flag gates one operation class
+/// independently; a flag that is absent from the config is off. With every
+/// flag off (the default) the MCP server exposes no write tool at all —
+/// equivalent to the previous strictly-read-only behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpWrite {
+    /// Attach/detach *existing* labels on mails (`add_label`, `remove_label`).
+    /// Reversible; cannot create or alter labels themselves.
+    pub apply_label: bool,
+    /// Create new labels (`create_label`).
+    pub create_label: bool,
+    /// Rename/recolor existing labels (`edit_label`). Affects how every
+    /// already-labelled mail is presented. There is deliberately no delete.
+    pub edit_label: bool,
+    /// Reserved: move mails between folders. Not implemented yet — enabling
+    /// it does nothing today.
+    pub r#move: bool,
+    /// Reserved: manage inbox rules. Not implemented yet — enabling it does
+    /// nothing today.
+    pub inbox_rules: bool,
+}
+
+impl McpWrite {
+    /// Is at least one write operation unlocked?
+    pub fn any_enabled(self) -> bool {
+        self.apply_label || self.create_label || self.edit_label
+    }
+}
+
+/// What a connected LLM may read over the MCP server. The tiers differ only in
+/// how much they let a client *read*; mutating tools are gated separately and
+/// per-operation by [`McpWrite`] (all off by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum McpPermission {
@@ -83,6 +117,7 @@ impl Default for Config {
             mcp_permission: McpPermission::default(),
             mcp_port: default_mcp_port(),
             mcp_bind: default_mcp_bind(),
+            mcp_write: McpWrite::default(),
         }
     }
 }
@@ -235,6 +270,10 @@ smtp_port = 1025
             mcp_permission: McpPermission::Full,
             mcp_port: 1944,
             mcp_bind: "127.0.0.1".to_string(),
+            mcp_write: McpWrite {
+                apply_label: true,
+                ..Default::default()
+            },
         };
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();
@@ -268,6 +307,64 @@ mcp_port = 9999
         assert!(cfg.mcp_permission.is_enabled());
         assert!(!cfg.mcp_permission.allows_body());
         assert_eq!(cfg.mcp_port, 9999);
+    }
+
+    #[test]
+    fn test_mcp_write_defaults_all_off() {
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+mcp_permission = "full"
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert_eq!(cfg.mcp_write, McpWrite::default());
+        assert!(!cfg.mcp_write.apply_label);
+        assert!(!cfg.mcp_write.create_label);
+        assert!(!cfg.mcp_write.edit_label);
+        assert!(!cfg.mcp_write.r#move);
+        assert!(!cfg.mcp_write.inbox_rules);
+        assert!(!cfg.mcp_write.any_enabled());
+    }
+
+    #[test]
+    fn test_mcp_write_flags_are_independent() {
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+
+[mcp_write]
+apply_label = true
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert!(cfg.mcp_write.apply_label);
+        // Enabling one operation must not unlock any other.
+        assert!(!cfg.mcp_write.create_label);
+        assert!(!cfg.mcp_write.edit_label);
+        assert!(!cfg.mcp_write.r#move);
+        assert!(!cfg.mcp_write.inbox_rules);
+        assert!(cfg.mcp_write.any_enabled());
+    }
+
+    #[test]
+    fn test_mcp_write_move_key_spelling() {
+        // The reserved `move` flag must parse under its plain TOML name
+        // (it's a raw identifier in Rust).
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+
+[mcp_write]
+move = true
+inbox_rules = true
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert!(cfg.mcp_write.r#move);
+        assert!(cfg.mcp_write.inbox_rules);
+        // Reserved flags alone unlock no implemented operation.
+        assert!(!cfg.mcp_write.any_enabled());
     }
 
     #[test]

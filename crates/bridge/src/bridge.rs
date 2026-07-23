@@ -254,6 +254,7 @@ impl BridgeHandle {
         let mcp_port = config.mcp_port;
         let mcp_bind = config.mcp_bind.clone();
         let mcp_permission = config.mcp_permission;
+        let mcp_write = config.mcp_write;
 
         // Build the realtime event bus and hydrate its catch-up state from
         // disk so the next reconnect resumes from the last processed batch.
@@ -386,8 +387,8 @@ impl BridgeHandle {
                 imap_tls,
                 pw.clone(),
             ));
-            // Read-only MCP server — no-op when the tier is Disabled, so always
-            // safe to spawn. Kept out of the select! (a disabled server returns
+            // MCP server — no-op when the tier is Disabled, so always safe to
+            // spawn. Kept out of the select! (a disabled server returns
             // immediately and must not trigger teardown).
             let mcp_handle = tokio::spawn(crate::mcp::serve(
                 mcp_bind.clone(),
@@ -397,6 +398,7 @@ impl BridgeHandle {
                 backend.clone(),
                 pw.clone(),
                 mcp_permission,
+                mcp_write,
                 shutdown_sync_rx.clone(),
             ));
             let mut smtp_handle =
