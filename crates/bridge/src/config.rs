@@ -45,8 +45,9 @@ pub struct McpWrite {
     /// Rename/recolor existing labels (`edit_label`). Affects how every
     /// already-labelled mail is presented. There is deliberately no delete.
     pub edit_label: bool,
-    /// Reserved: move mails between folders. Not implemented yet — enabling
-    /// it does nothing today.
+    /// Move mails between folders (`move_mail`). Trash and Spam are refused
+    /// as targets — Tuta auto-empties both, so filing there would be deletion
+    /// by another name.
     pub r#move: bool,
     /// Reserved: manage inbox rules. Not implemented yet — enabling it does
     /// nothing today.
@@ -56,7 +57,7 @@ pub struct McpWrite {
 impl McpWrite {
     /// Is at least one write operation unlocked?
     pub fn any_enabled(self) -> bool {
-        self.apply_label || self.create_label || self.edit_label
+        self.apply_label || self.create_label || self.edit_label || self.r#move
     }
 }
 
@@ -349,8 +350,8 @@ apply_label = true
 
     #[test]
     fn test_mcp_write_move_key_spelling() {
-        // The reserved `move` flag must parse under its plain TOML name
-        // (it's a raw identifier in Rust).
+        // The `move` flag must parse under its plain TOML name (it's a raw
+        // identifier in Rust).
         let toml = r#"
 email = "test@tuta.com"
 imap_port = 1143
@@ -363,8 +364,14 @@ inbox_rules = true
         let cfg = parse_config(toml).unwrap();
         assert!(cfg.mcp_write.r#move);
         assert!(cfg.mcp_write.inbox_rules);
-        // Reserved flags alone unlock no implemented operation.
-        assert!(!cfg.mcp_write.any_enabled());
+        // `move` is implemented; `inbox_rules` is still reserved and alone
+        // unlocks no operation.
+        assert!(cfg.mcp_write.any_enabled());
+        let reserved_only = McpWrite {
+            inbox_rules: true,
+            ..Default::default()
+        };
+        assert!(!reserved_only.any_enabled());
     }
 
     #[test]
