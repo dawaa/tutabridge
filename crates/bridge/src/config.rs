@@ -55,12 +55,24 @@ pub struct McpWrite {
     /// allowed (block-sender rules, mirroring the official client). Reading
     /// rules (`list_inbox_rules`) is always on, like the other reads.
     pub inbox_rules: bool,
+    /// Manage mail-address aliases (`create_alias`, `set_alias_status`,
+    /// `delete_alias`). Activate/deactivate exists only for Tuta-domain
+    /// aliases; custom-domain aliases are created/deleted outright (the
+    /// server has no disabled state for them). Never touches mail — a
+    /// removed alias only bounces *new* inbound. Reading (`list_aliases`)
+    /// is always on, like the other reads.
+    pub aliases: bool,
 }
 
 impl McpWrite {
     /// Is at least one write operation unlocked?
     pub fn any_enabled(self) -> bool {
-        self.apply_label || self.create_label || self.edit_label || self.r#move || self.inbox_rules
+        self.apply_label
+            || self.create_label
+            || self.edit_label
+            || self.r#move
+            || self.inbox_rules
+            || self.aliases
     }
 }
 
@@ -388,6 +400,10 @@ inbox_rules = true
             },
             McpWrite {
                 inbox_rules: true,
+                ..Default::default()
+            },
+            McpWrite {
+                aliases: true,
                 ..Default::default()
             },
         ] {

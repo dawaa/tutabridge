@@ -104,12 +104,13 @@ pub async fn serve(
         "MCP server listening on http://{bind}:{port}/mcp (read tier={permission:?}, write={})",
         if write.any_enabled() {
             format!(
-                "[apply_label={} create_label={} edit_label={} move={} inbox_rules={}]",
+                "[apply_label={} create_label={} edit_label={} move={} inbox_rules={} aliases={}]",
                 write.apply_label,
                 write.create_label,
                 write.edit_label,
                 write.r#move,
-                write.inbox_rules
+                write.inbox_rules,
+                write.aliases
             )
         } else {
             "off".to_string()
@@ -344,6 +345,53 @@ fn tools_list(write: McpWrite) -> Value {
             }
         }));
     }
+    if write.aliases {
+        arr.push(json!({
+            "name": "create_alias",
+            "description": "Add a mail-address alias (an extra address that \
+    delivers into this mailbox). The address must be available on a domain \
+    this account can use. A previously deleted custom-domain alias can be \
+    re-created.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string",
+                        "description": "Full address, e.g. shop@your-domain.tld." }
+                },
+                "required": ["address"]
+            }
+        }));
+        arr.push(json!({
+            "name": "set_alias_status",
+            "description": "Activate or deactivate a Tuta-domain alias \
+    (tuta.com, tutanota.com, …). Refused for custom-domain aliases — the \
+    server has no disabled state for those, so 'deactivating' one would \
+    delete it; use delete_alias / create_alias instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string" },
+                    "enabled": { "type": "boolean",
+                        "description": "true activates, false deactivates." }
+                },
+                "required": ["address", "enabled"]
+            }
+        }));
+        arr.push(json!({
+            "name": "delete_alias",
+            "description": "Permanently remove a custom-domain alias. New \
+    mail to it bounces afterwards; mail already received stays. Refused for \
+    Tuta-domain aliases (the server only ever deactivates those — use \
+    set_alias_status).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "address": { "type": "string" }
+                },
+                "required": ["address"]
+            }
+        }));
+    }
     tools
 }
 
@@ -404,6 +452,13 @@ fn read_tools_list() -> Value {
     matching incoming mail into folders). Read-only view; rules are evaluated \
     by Tuta clients, not by the server or this bridge.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_aliases",
+            "description": "List the account's mail-address aliases (extra \
+    addresses delivering into this mailbox) with their enabled state, the \
+    primary address, and the plan's alias counters.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -437,6 +492,10 @@ async fn call_tool(state: &McpState, params: Value) -> Result<Value, (i64, Strin
         "create_inbox_rule" => tool_create_inbox_rule(state, &args).await,
         "edit_inbox_rule" => tool_edit_inbox_rule(state, &args).await,
         "delete_inbox_rule" => tool_delete_inbox_rule(state, &args).await,
+        "list_aliases" => tool_list_aliases(state).await,
+        "create_alias" => tool_create_alias(state, &args).await,
+        "set_alias_status" => tool_set_alias_status(state, &args).await,
+        "delete_alias" => tool_delete_alias(state, &args).await,
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -615,6 +674,7 @@ fn write_gate(tool: &str, write: McpWrite) -> Result<(), String> {
         "create_inbox_rule" | "edit_inbox_rule" | "delete_inbox_rule" => {
             ("inbox_rules", write.inbox_rules)
         }
+        "create_alias" | "set_alias_status" | "delete_alias" => ("aliases", write.aliases),
         _ => return Ok(()),
     };
     if enabled {
@@ -791,6 +851,40 @@ fn rule_type_name(code: &str) -> &str {
         .map(|(_, n)| *n)
         // An unknown code (newer client wrote it) is shown raw, not hidden.
         .unwrap_or(code)
+}
+
+/// The Tuta-owned mail domains (`TUTA_MAIL_ADDRESS_DOMAINS` in the TS
+/// client). The alias-status DELETE call *deactivates* an alias on these
+/// domains but permanently *deletes* one on any other (custom) domain — the
+/// server decides by domain, so the tools split along this list.
+const TUTA_MAIL_DOMAINS: [&str; 6] = [
+    "tuta.com",
+    "tutamail.com",
+    "tuta.io",
+    "tutanota.com",
+    "tutanota.de",
+    "keemail.me",
+];
+
+fn is_tuta_domain_address(address: &str) -> bool {
+    address
+        .rsplit_once('@')
+        .is_some_and(|(_, domain)| TUTA_MAIL_DOMAINS.contains(&domain))
+}
+
+/// Pull the 'address' argument, trimmed + lowercased (addresses are
+/// case-insensitive; the official client normalizes the same way).
+fn clean_alias_address(args: &Value) -> Result<String, String> {
+    let address = args
+        .get("address")
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| "requires an 'address' string".to_string())?
+        .trim()
+        .to_lowercase();
+    if !is_mail_address(&address) {
+        return Err(format!("'{address}' is not a valid mail address"));
+    }
+    Ok(address)
 }
 
 /// Address-type rules (`from_equals` and the three `recipient_*` ones) get
@@ -1110,6 +1204,112 @@ async fn tool_delete_inbox_rule(state: &McpState, args: &Value) -> Result<String
     })))
 }
 
+async fn tool_list_aliases(state: &McpState) -> Result<String, String> {
+    let overview = state.backend.list_aliases().await?;
+    let aliases: Vec<Value> = overview
+        .aliases
+        .iter()
+        .map(|a| {
+            json!({
+                "address": a.address,
+                "enabled": a.enabled,
+                "domain": if is_tuta_domain_address(&a.address) { "tuta" } else { "custom" },
+            })
+        })
+        .collect();
+    Ok(pretty(&json!({
+        "primary": overview.primary,
+        "aliases": aliases,
+        "counters": {
+            "total": overview.total_aliases,
+            "used": overview.used_aliases,
+            "enabled": overview.enabled_aliases,
+            "free": overview.free_aliases,
+        },
+    })))
+}
+
+async fn tool_create_alias(state: &McpState, args: &Value) -> Result<String, String> {
+    let address = clean_alias_address(args)?;
+    let overview = state.backend.list_aliases().await?;
+    if overview.primary.as_deref() == Some(address.as_str())
+        || overview.aliases.iter().any(|a| a.address == address)
+    {
+        return Err(format!(
+            "'{address}' is already an address of this account. Use list_aliases."
+        ));
+    }
+    // Same pre-check the official add dialog runs; the server would reject a
+    // taken/foreign address anyway, this just gives a clean error.
+    if !state.backend.is_mail_address_available(&address).await? {
+        return Err(format!(
+            "'{address}' is not available — taken, or not on a domain this \
+    account can use."
+        ));
+    }
+    state.backend.create_alias(&address).await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "created": { "address": address },
+    })))
+}
+
+async fn tool_set_alias_status(state: &McpState, args: &Value) -> Result<String, String> {
+    let address = clean_alias_address(args)?;
+    let enabled = args
+        .get("enabled")
+        .and_then(|e| e.as_bool())
+        .ok_or_else(|| "requires an 'enabled' boolean".to_string())?;
+    let overview = state.backend.list_aliases().await?;
+    let alias = overview
+        .aliases
+        .iter()
+        .find(|a| a.address == address)
+        .ok_or_else(|| format!("No alias '{address}'. Use list_aliases."))?;
+    // The server call behind "deactivate" DELETES a custom-domain alias
+    // outright — never do that under a tool name that promises reversibility.
+    if !is_tuta_domain_address(&address) {
+        return Err(format!(
+            "'{address}' is a custom-domain alias; the server has no disabled \
+    state for those, so deactivating would delete it. Use delete_alias (and \
+    create_alias to bring it back)."
+        ));
+    }
+    if alias.enabled == enabled {
+        return Err(format!(
+            "Alias '{address}' is already {}.",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+    }
+    state.backend.set_alias_status(&address, enabled).await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "address": address,
+        "enabled": enabled,
+    })))
+}
+
+async fn tool_delete_alias(state: &McpState, args: &Value) -> Result<String, String> {
+    let address = clean_alias_address(args)?;
+    let overview = state.backend.list_aliases().await?;
+    if !overview.aliases.iter().any(|a| a.address == address) {
+        return Err(format!("No alias '{address}'. Use list_aliases."));
+    }
+    if is_tuta_domain_address(&address) {
+        return Err(format!(
+            "'{address}' is a Tuta-domain alias; the server never deletes \
+    those, only deactivates them. Use set_alias_status."
+        ));
+    }
+    state.backend.set_alias_status(&address, false).await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "deleted": { "address": address },
+        "note": "New mail to this address bounces from now on; mail already \
+    received stays. create_alias can bring the address back.",
+    })))
+}
+
 /// Resolve the `mail_ids` argument (a non-empty string array) to full id
 /// tuples via the local store. Errors on the first unknown id — no partial
 /// writes on a half-valid list.
@@ -1323,6 +1523,7 @@ mod tests {
                 "get_message",
                 "list_labels",
                 "list_inbox_rules",
+                "list_aliases",
             ]
         );
         // None of the default tools are mutating — no write-ish verbs.
@@ -1385,6 +1586,20 @@ mod tests {
         assert!(!rules.contains(&"create_label".to_string()));
         assert!(!rules.contains(&"edit_label".to_string()));
         assert!(!rules.contains(&"move_mail".to_string()));
+        assert!(!rules.contains(&"create_alias".to_string()));
+
+        let aliases = tool_names(McpWrite {
+            aliases: true,
+            ..Default::default()
+        });
+        assert!(aliases.contains(&"create_alias".to_string()));
+        assert!(aliases.contains(&"set_alias_status".to_string()));
+        assert!(aliases.contains(&"delete_alias".to_string()));
+        assert!(!aliases.contains(&"add_label".to_string()));
+        assert!(!aliases.contains(&"create_label".to_string()));
+        assert!(!aliases.contains(&"edit_label".to_string()));
+        assert!(!aliases.contains(&"move_mail".to_string()));
+        assert!(!aliases.contains(&"create_inbox_rule".to_string()));
     }
 
     #[test]
@@ -1397,6 +1612,7 @@ mod tests {
             "get_message",
             "list_labels",
             "list_inbox_rules",
+            "list_aliases",
         ] {
             assert!(write_gate(read, off).is_ok(), "{read} must never be gated");
         }
@@ -1409,6 +1625,9 @@ mod tests {
             ("create_inbox_rule", "inbox_rules"),
             ("edit_inbox_rule", "inbox_rules"),
             ("delete_inbox_rule", "inbox_rules"),
+            ("create_alias", "aliases"),
+            ("set_alias_status", "aliases"),
+            ("delete_alias", "aliases"),
         ] {
             let err = write_gate(tool, off).unwrap_err();
             assert!(
@@ -1422,6 +1641,7 @@ mod tests {
             edit_label: true,
             r#move: true,
             inbox_rules: true,
+            aliases: true,
         };
         for tool in [
             "add_label",
@@ -1432,6 +1652,9 @@ mod tests {
             "create_inbox_rule",
             "edit_inbox_rule",
             "delete_inbox_rule",
+            "create_alias",
+            "set_alias_status",
+            "delete_alias",
         ] {
             assert!(write_gate(tool, all_on).is_ok());
         }
@@ -1504,6 +1727,30 @@ mod tests {
         ] {
             assert!(!lossy_rule_target(ok), "{ok:?} must be a valid rule target");
         }
+    }
+
+    #[test]
+    fn alias_domain_split_matches_the_client() {
+        // The six TUTA_MAIL_ADDRESS_DOMAINS from the TS client.
+        for tuta in [
+            "a@tuta.com",
+            "a@tutamail.com",
+            "a@tuta.io",
+            "a@tutanota.com",
+            "a@tutanota.de",
+            "a@keemail.me",
+        ] {
+            assert!(is_tuta_domain_address(tuta), "{tuta} is a Tuta domain");
+        }
+        // Everything else is custom — including subdomains of Tuta domains.
+        for custom in ["a@thelad.io", "a@example.com", "a@mail.tuta.com", "nodomain"] {
+            assert!(!is_tuta_domain_address(custom), "{custom} is not");
+        }
+
+        let args = json!({ "address": "  Shop@TheLad.io " });
+        assert_eq!(clean_alias_address(&args).unwrap(), "shop@thelad.io");
+        assert!(clean_alias_address(&json!({ "address": "not-an-address" })).is_err());
+        assert!(clean_alias_address(&json!({})).is_err());
     }
 
     #[test]

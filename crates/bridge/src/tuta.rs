@@ -9,7 +9,10 @@ use tutasdk::bindings::file_client::{FileClient, FileClientError};
 use tutasdk::bindings::rest_client::RestClient;
 use tutasdk::blobs::blob_facade::FileData;
 use tutasdk::crypto_entity_client::CryptoEntityClient;
-use tutasdk::entities::generated::sys::{BlobReferenceTokenWrapper, RootInstance};
+use tutasdk::entities::generated::sys::{
+    BlobReferenceTokenWrapper, DomainMailAddressAvailabilityData, GroupInfo, MailAddressAliasGetIn,
+    MailAddressAliasServiceData, MailAddressAliasServiceDataDelete, RootInstance,
+};
 use tutasdk::entities::generated::tutanota::{
     ApplyLabelServicePostIn, AttachmentKeyData, ConversationEntry, DraftAttachment,
     DraftCreateData, DraftData, DraftRecipient, InboxRule, Mail, MailBox, MailDetails,
@@ -18,6 +21,7 @@ use tutasdk::entities::generated::tutanota::{
 };
 use tutasdk::entities::Entity;
 use tutasdk::folder_system::{FolderSystem, MailSetKind};
+use tutasdk::services::generated::sys::{DomainMailAddressAvailabilityService, MailAddressAliasService};
 use tutasdk::services::generated::tutanota::{
     ApplyLabelService, DraftService, ManageLabelService, SendDraftService,
 };
@@ -92,6 +96,26 @@ pub struct InboxRuleInfo {
     /// Target folder `MailSet` element id (pairs with `FolderInfo.id`).
     pub target_folder_id: String,
     pub exclude_from_spam_filter: bool,
+}
+
+/// One entry of `GroupInfo.mailAddressAliases` — an extra address delivering
+/// into this mailbox.
+#[derive(Debug, Clone)]
+pub struct AliasInfo {
+    pub address: String,
+    pub enabled: bool,
+}
+
+/// The alias list plus the plan's alias counters, read together.
+#[derive(Debug, Clone)]
+pub struct AliasOverview {
+    /// The account's primary address (`GroupInfo.mailAddress`).
+    pub primary: Option<String>,
+    pub aliases: Vec<AliasInfo>,
+    pub free_aliases: i64,
+    pub total_aliases: i64,
+    pub used_aliases: i64,
+    pub enabled_aliases: i64,
 }
 
 #[async_trait::async_trait]
@@ -213,6 +237,24 @@ pub trait MailBackend: Send + Sync {
     /// mail already filed by it stays where it is.
     async fn delete_inbox_rule(&self, _rule_id: &str) -> Result<(), String> {
         Err("inbox rules not supported by this backend".to_string())
+    }
+    async fn list_aliases(&self) -> Result<AliasOverview, String> {
+        Err("aliases not supported by this backend".to_string())
+    }
+    /// Ask the server whether `address` can be added to this account.
+    async fn is_mail_address_available(&self, _address: &str) -> Result<bool, String> {
+        Err("aliases not supported by this backend".to_string())
+    }
+    async fn create_alias(&self, _address: &str) -> Result<(), String> {
+        Err("aliases not supported by this backend".to_string())
+    }
+    /// Enable (`restore = true`) or disable (`restore = false`) an alias —
+    /// one server call for both, `MailAddressAliasService` DELETE. On
+    /// `false` the server only *deactivates* a Tuta-domain alias but
+    /// *DELETES* a custom-domain one (`MailAddressTable.ts`) — callers must
+    /// refuse whichever side of that they consider lossy.
+    async fn set_alias_status(&self, _address: &str, _restore: bool) -> Result<(), String> {
+        Err("aliases not supported by this backend".to_string())
     }
 }
 
@@ -1515,6 +1557,91 @@ impl MailBackend for TutaSession {
             Ok(())
         })
         .await
+    }
+
+    async fn list_aliases(&self) -> Result<AliasOverview, String> {
+        // Aliases live on the user group's GroupInfo, the counters come from
+        // the alias service — the same two sources MailAddressTableModel reads.
+        let group_info_id = self.logged_in.get_user().userGroup.groupInfo.clone();
+        let info: GroupInfo = self
+            .crypto_client()
+            .load::<GroupInfo, IdTupleGenerated>(&group_info_id)
+            .await
+            .map_err(|e| format!("Loading user GroupInfo: {e}"))?;
+        let counters = self
+            .logged_in
+            .get_service_executor()
+            .get::<MailAddressAliasService>(
+                MailAddressAliasGetIn {
+                    _format: 0,
+                    targetGroup: self.logged_in.get_user_group_id(),
+                },
+                ExtraServiceParams::default(),
+            )
+            .await
+            .map_err(|e| format!("Loading alias counters: {e}"))?;
+        Ok(AliasOverview {
+            primary: info.mailAddress.clone(),
+            aliases: info
+                .mailAddressAliases
+                .iter()
+                .map(|a| AliasInfo {
+                    address: a.mailAddress.clone(),
+                    enabled: a.enabled,
+                })
+                .collect(),
+            free_aliases: counters.nbrOfFreeAliases,
+            total_aliases: counters.totalAliases,
+            used_aliases: counters.usedAliases,
+            enabled_aliases: counters.enabledAliases,
+        })
+    }
+
+    async fn is_mail_address_available(&self, address: &str) -> Result<bool, String> {
+        let ret = self
+            .logged_in
+            .get_service_executor()
+            .get::<DomainMailAddressAvailabilityService>(
+                DomainMailAddressAvailabilityData {
+                    _format: 0,
+                    mailAddress: address.to_string(),
+                },
+                ExtraServiceParams::default(),
+            )
+            .await
+            .map_err(|e| format!("Checking address availability: {e}"))?;
+        Ok(ret.available)
+    }
+
+    async fn create_alias(&self, address: &str) -> Result<(), String> {
+        self.logged_in
+            .get_service_executor()
+            .post::<MailAddressAliasService>(
+                MailAddressAliasServiceData {
+                    _format: 0,
+                    mailAddress: address.to_string(),
+                    group: self.logged_in.get_user_group_id(),
+                },
+                ExtraServiceParams::default(),
+            )
+            .await
+            .map_err(|e| format!("Creating alias: {e}"))
+    }
+
+    async fn set_alias_status(&self, address: &str, restore: bool) -> Result<(), String> {
+        self.logged_in
+            .get_service_executor()
+            .delete::<MailAddressAliasService>(
+                MailAddressAliasServiceDataDelete {
+                    _format: 0,
+                    mailAddress: address.to_string(),
+                    restore,
+                    group: self.logged_in.get_user_group_id(),
+                },
+                ExtraServiceParams::default(),
+            )
+            .await
+            .map_err(|e| format!("Updating alias status: {e}"))
     }
 }
 
