@@ -15,8 +15,11 @@
 //! that calls tools it wasn't offered). With all flags off the server is
 //! exactly the old strictly-read-only surface. There is deliberately no tool
 //! that sends, deletes or trashes mail, in any configuration — which is why
-//! `move_mail` refuses Trash and Spam as targets: Tuta auto-empties both, so
-//! a move there would be deletion by another name.
+//! `move_mail` refuses Trash and Spam as targets (Tuta auto-empties both, so
+//! a move there would be deletion by another name), and why inbox rules may
+//! not target Trash. Rules MAY target Spam, mirroring the official client's
+//! block-sender rules — that filing is prospective and visible, not a move
+//! of existing mail.
 //!
 //! Transport: a single `POST /mcp` endpoint bound to `127.0.0.1`, answering
 //! each JSON-RPC request with a plain `application/json` response (no SSE — the
@@ -101,8 +104,12 @@ pub async fn serve(
         "MCP server listening on http://{bind}:{port}/mcp (read tier={permission:?}, write={})",
         if write.any_enabled() {
             format!(
-                "[apply_label={} create_label={} edit_label={} move={}]",
-                write.apply_label, write.create_label, write.edit_label, write.r#move
+                "[apply_label={} create_label={} edit_label={} move={} inbox_rules={}]",
+                write.apply_label,
+                write.create_label,
+                write.edit_label,
+                write.r#move,
+                write.inbox_rules
             )
         } else {
             "off".to_string()
@@ -204,7 +211,7 @@ fn tools_list(write: McpWrite) -> Value {
         arr.push(json!({
             "name": "add_label",
             "description": "Attach an existing label to one or more messages. \
-    The label must already exist (see list_labels); this never creates one.",
+        The label must already exist (see list_labels); this never creates one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -248,7 +255,7 @@ fn tools_list(write: McpWrite) -> Value {
         arr.push(json!({
             "name": "edit_label",
             "description": "Rename and/or recolor an existing label. Affects how \
-    every mail carrying it is shown.",
+        every mail carrying it is shown.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -275,6 +282,65 @@ fn tools_list(write: McpWrite) -> Value {
                         "description": "Target folder path (see list_folders), e.g. Archive or Work/Receipts." }
                 },
                 "required": ["mail_ids", "folder"]
+            }
+        }));
+    }
+    if write.inbox_rules {
+        arr.push(json!({
+            "name": "create_inbox_rule",
+            "description": "Add an inbox rule (a filter that files matching \
+    incoming mail into a folder). Trash is never accepted as a target; Spam \
+    is (a block-sender rule — it is auto-excluded from the spam filter, like \
+    in the official client). NOTE: rules are evaluated by Tuta clients, not \
+    the server — a rule created here does nothing until a Tuta client is \
+    running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string",
+                        "enum": ["from_equals", "recipient_to_equals", "recipient_cc_equals",
+                                 "recipient_bcc_equals", "subject_contains", "mail_header_contains"],
+                        "description": "What the rule matches on." },
+                    "value": { "type": "string",
+                        "description": "Match value. For the address types: a mail \
+    address, a domain, or a /regex/. For subject/header: a substring or /regex/." },
+                    "folder": { "type": "string",
+                        "description": "Target folder path (see list_folders)." },
+                    "exclude_from_spam_filter": { "type": "boolean",
+                        "description": "Let matching mail bypass the spam filter (default false)." }
+                },
+                "required": ["type", "value", "folder"]
+            }
+        }));
+        arr.push(json!({
+            "name": "edit_inbox_rule",
+            "description": "Change an existing inbox rule's type, value, target \
+    folder and/or spam-filter bypass. Trash is never accepted as a target; \
+    Spam is (auto-excluded from the spam filter).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rule_id": { "type": "string", "description": "Rule id (from list_inbox_rules)." },
+                    "type": { "type": "string",
+                        "enum": ["from_equals", "recipient_to_equals", "recipient_cc_equals",
+                                 "recipient_bcc_equals", "subject_contains", "mail_header_contains"] },
+                    "value": { "type": "string" },
+                    "folder": { "type": "string", "description": "New target folder path." },
+                    "exclude_from_spam_filter": { "type": "boolean" }
+                },
+                "required": ["rule_id"]
+            }
+        }));
+        arr.push(json!({
+            "name": "delete_inbox_rule",
+            "description": "Delete one inbox rule. This removes the filter \
+    itself, never any mail — messages the rule already filed stay where they are.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rule_id": { "type": "string", "description": "Rule id (from list_inbox_rules)." }
+                },
+                "required": ["rule_id"]
             }
         }));
     }
@@ -331,6 +397,13 @@ fn read_tools_list() -> Value {
             "description": "List the mailbox's labels (tags a mail can carry in \
     addition to its folder).",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_inbox_rules",
+            "description": "List the account's inbox rules (filters that file \
+    matching incoming mail into folders). Read-only view; rules are evaluated \
+    by Tuta clients, not by the server or this bridge.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -360,6 +433,10 @@ async fn call_tool(state: &McpState, params: Value) -> Result<Value, (i64, Strin
         "create_label" => tool_create_label(state, &args).await,
         "edit_label" => tool_edit_label(state, &args).await,
         "move_mail" => tool_move_mail(state, &args).await,
+        "list_inbox_rules" => tool_list_inbox_rules(state).await,
+        "create_inbox_rule" => tool_create_inbox_rule(state, &args).await,
+        "edit_inbox_rule" => tool_edit_inbox_rule(state, &args).await,
+        "delete_inbox_rule" => tool_delete_inbox_rule(state, &args).await,
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -535,6 +612,9 @@ fn write_gate(tool: &str, write: McpWrite) -> Result<(), String> {
         "create_label" => ("create_label", write.create_label),
         "edit_label" => ("edit_label", write.edit_label),
         "move_mail" => ("move", write.r#move),
+        "create_inbox_rule" | "edit_inbox_rule" | "delete_inbox_rule" => {
+            ("inbox_rules", write.inbox_rules)
+        }
         _ => return Ok(()),
     };
     if enabled {
@@ -654,7 +734,9 @@ async fn tool_move_mail(state: &McpState, args: &Value) -> Result<String, String
         .store
         .folder_by_imap_path(folder_path)
         .await
-        .ok_or_else(|| format!("No folder '{folder_path}'. Use list_folders to see what exists."))?;
+        .ok_or_else(|| {
+            format!("No folder '{folder_path}'. Use list_folders to see what exists.")
+        })?;
     if lossy_move_target(target.kind) {
         return Err(format!(
             "Refusing to move mail to {}: Tuta empties that folder automatically, \
@@ -676,6 +758,356 @@ async fn tool_move_mail(state: &McpState, args: &Value) -> Result<String, String
 /// which the MCP surface must never be able to do.
 fn lossy_move_target(kind: MailSetKind) -> bool {
     matches!(kind, MailSetKind::Trash | MailSetKind::Spam)
+}
+
+// --- inbox rules -----------------------------------------------------------
+
+/// MCP-surface name for each `InboxRuleType` wire code (`Utils.ts` in the
+/// Tuta client). Rules store the code; the tools speak the name.
+const INBOX_RULE_TYPES: [(&str, &str); 6] = [
+    ("0", "from_equals"),
+    ("1", "recipient_to_equals"),
+    ("2", "recipient_cc_equals"),
+    ("3", "recipient_bcc_equals"),
+    ("4", "subject_contains"),
+    ("5", "mail_header_contains"),
+];
+
+fn rule_type_code(name: &str) -> Result<&'static str, String> {
+    INBOX_RULE_TYPES
+        .iter()
+        .find(|(code, n)| *n == name || *code == name)
+        .map(|(code, _)| *code)
+        .ok_or_else(|| {
+            let names: Vec<&str> = INBOX_RULE_TYPES.iter().map(|(_, n)| *n).collect();
+            format!("Unknown rule type '{name}'. One of: {}", names.join(", "))
+        })
+}
+
+fn rule_type_name(code: &str) -> &str {
+    INBOX_RULE_TYPES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, n)| *n)
+        // An unknown code (newer client wrote it) is shown raw, not hidden.
+        .unwrap_or(code)
+}
+
+/// Address-type rules (`from_equals` and the three `recipient_*` ones) get
+/// their value trimmed + lowercased and shape-checked; subject/header rules
+/// take any text verbatim. Both mirror the official rule dialog
+/// (`AddInboxRuleDialog.ts`).
+fn is_address_rule(code: &str) -> bool {
+    matches!(code, "0" | "1" | "2" | "3")
+}
+
+fn clean_rule_value(code: &str, value: &str) -> String {
+    if is_address_rule(code) {
+        value.trim().to_lowercase()
+    } else {
+        value.to_string()
+    }
+}
+
+fn validate_rule_value(code: &str, cleaned: &str) -> Result<(), String> {
+    if cleaned.is_empty() {
+        return Err("Rule value is empty".to_string());
+    }
+    if is_address_rule(code)
+        && !is_regex_form(cleaned)
+        && !is_domain_name(cleaned)
+        && !is_mail_address(cleaned)
+    {
+        return Err(format!(
+            "'{cleaned}' is not a mail address, a domain, or a /regex/ — \
+    which is what a {} rule matches on.",
+            rule_type_name(code)
+        ));
+    }
+    Ok(())
+}
+
+/// `/pattern/` or `/pattern/flags` — the shape the Tuta client treats as a
+/// regex (`FormatUtils.isRegularExpression`: flags ⊆ gimsuy, no repeats).
+/// The pattern itself is not compiled here: it will run as a JS `RegExp` in
+/// the official client, whose dialect this bridge can't check.
+fn is_regex_form(v: &str) -> bool {
+    let Some(rest) = v.strip_prefix('/') else {
+        return false;
+    };
+    let Some(last_slash) = rest.rfind('/') else {
+        return false;
+    };
+    let mut seen = [false; 6];
+    rest[last_slash + 1..].chars().all(|c| {
+        let i = match c {
+            'g' => 0,
+            'i' => 1,
+            'm' => 2,
+            's' => 3,
+            'u' => 4,
+            'y' => 5,
+            _ => return false,
+        };
+        !std::mem::replace(&mut seen[i], true)
+    })
+}
+
+/// Mirror of the client's `DOMAIN_REGEXP`: dot-separated parts of
+/// `[A-Za-z0-9_+-]`, at least two, no leading `-`.
+fn is_domain_name(v: &str) -> bool {
+    fn part_ok(p: &str) -> bool {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+    }
+    !v.starts_with('-') && v.contains('.') && v.split('.').all(part_ok)
+}
+
+/// Mirror of the client's non-strict `isMailAddress`: RFC-length cap, no
+/// grouping/quoting characters, `local@domain` with a valid domain.
+fn is_mail_address(v: &str) -> bool {
+    if v.len() > 254 || v.starts_with('-') {
+        return false;
+    }
+    if v.chars().any(|c| ",():;<>[]\\".contains(c)) {
+        return false;
+    }
+    match v.rsplit_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && !local.chars().any(|c| c.is_whitespace() || c == '@')
+                && is_domain_name(domain)
+        }
+        None => false,
+    }
+}
+
+/// Trash is refused as a rule target: mail filed there is auto-emptied, so
+/// the rule would discard matching mail with no trace. Spam IS allowed —
+/// the official client supports spam-filing rules ("block sender") and the
+/// bridge mirrors it, including force-setting `excludeFromSpamFilter` on
+/// them (`AddInboxRuleDialog.ts`) so they keep firing.
+fn lossy_rule_target(kind: MailSetKind) -> bool {
+    matches!(kind, MailSetKind::Trash)
+}
+
+/// Resolve a rule's target folder path to its id tuple + path + kind,
+/// refusing lossy targets (see [`lossy_rule_target`]).
+async fn resolve_rule_target(
+    state: &McpState,
+    folder_path: &str,
+) -> Result<(IdTupleGenerated, String, MailSetKind), String> {
+    let target = state
+        .store
+        .folder_by_imap_path(folder_path)
+        .await
+        .ok_or_else(|| {
+            format!("No folder '{folder_path}'. Use list_folders to see what exists.")
+        })?;
+    if lossy_rule_target(target.kind) {
+        return Err(format!(
+            "Refusing {} as a rule target: Tuta empties that folder \
+    automatically, so the rule would silently discard every matching mail.",
+            target.imap_path
+        ));
+    }
+    Ok((
+        IdTupleGenerated {
+            list_id: tutasdk::GeneratedId(target.list_id),
+            element_id: tutasdk::GeneratedId(target.id),
+        },
+        target.imap_path,
+        target.kind,
+    ))
+}
+
+async fn tool_list_inbox_rules(state: &McpState) -> Result<String, String> {
+    let rules = state.backend.list_inbox_rules().await?;
+    let folders = state.store.list_folders().await;
+    let out: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            // A rule can point at a deleted folder — show null, don't drop it.
+            let folder = folders
+                .iter()
+                .find(|f| f.id == r.target_folder_id)
+                .map(|f| f.imap_path.clone());
+            json!({
+                "id": r.id,
+                "type": rule_type_name(&r.rule_type),
+                "value": r.value,
+                "target_folder": folder,
+                "exclude_from_spam_filter": r.exclude_from_spam_filter,
+            })
+        })
+        .collect();
+    Ok(pretty(&json!({
+        "rules": out,
+        "note": "Rules are evaluated by Tuta clients when new mail arrives, \
+    not by the server or this bridge.",
+    })))
+}
+
+async fn tool_create_inbox_rule(state: &McpState, args: &Value) -> Result<String, String> {
+    let code = rule_type_code(
+        args.get("type")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| "requires a 'type' string".to_string())?,
+    )?;
+    let value = clean_rule_value(
+        code,
+        args.get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "requires a 'value' string".to_string())?,
+    );
+    validate_rule_value(code, &value)?;
+    let folder_path = args
+        .get("folder")
+        .and_then(|f| f.as_str())
+        .ok_or_else(|| "requires a 'folder' string".to_string())?;
+    let (target, target_path, target_kind) = resolve_rule_target(state, folder_path).await?;
+    // Like the official client: a spam-filing rule is always excluded from
+    // the spam filter, so it keeps firing on already-flagged senders.
+    let exclude = matches!(target_kind, MailSetKind::Spam)
+        || args
+            .get("exclude_from_spam_filter")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+
+    // Same duplicate guard as the official dialog: one rule per (type, value).
+    let existing = state.backend.list_inbox_rules().await?;
+    if existing
+        .iter()
+        .any(|r| r.rule_type == code && r.value == value)
+    {
+        return Err(format!(
+            "A {} rule for '{value}' already exists",
+            rule_type_name(code)
+        ));
+    }
+
+    state
+        .backend
+        .create_inbox_rule(code, &value, target, exclude)
+        .await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "created": {
+            "type": rule_type_name(code),
+            "value": value,
+            "target_folder": target_path,
+            "exclude_from_spam_filter": exclude,
+        },
+        "note": "The rule takes effect when a Tuta client next processes inbox mail.",
+    })))
+}
+
+async fn tool_edit_inbox_rule(state: &McpState, args: &Value) -> Result<String, String> {
+    let rule_id = args
+        .get("rule_id")
+        .and_then(|r| r.as_str())
+        .ok_or_else(|| "requires a 'rule_id' string (from list_inbox_rules)".to_string())?;
+    let existing = state.backend.list_inbox_rules().await?;
+    let current = existing
+        .iter()
+        .find(|r| r.id == rule_id)
+        .ok_or_else(|| format!("No inbox rule with id {rule_id}. Use list_inbox_rules."))?;
+
+    let code = match args.get("type").and_then(|t| t.as_str()) {
+        Some(t) => rule_type_code(t)?,
+        None => current.rule_type.as_str(),
+    };
+    // The effective (type, value) pair is validated as a whole even when only
+    // one side changes — e.g. narrowing type to from_equals must re-check the
+    // kept value's shape.
+    let value = match args.get("value").and_then(|v| v.as_str()) {
+        Some(v) => clean_rule_value(code, v),
+        None => current.value.clone(),
+    };
+    validate_rule_value(code, &value)?;
+    let target = match args.get("folder").and_then(|f| f.as_str()) {
+        Some(path) => Some(resolve_rule_target(state, path).await?),
+        None => None,
+    };
+    // The spam-filing force applies to the *effective* target: the new one
+    // if the folder changes, else the rule's current one.
+    let effective_kind = match &target {
+        Some((_, _, kind)) => Some(*kind),
+        None => {
+            let folders = state.store.list_folders().await;
+            folders
+                .iter()
+                .find(|f| f.id == current.target_folder_id)
+                .map(|f| f.kind)
+        }
+    };
+    let exclude = if matches!(effective_kind, Some(MailSetKind::Spam)) {
+        Some(true)
+    } else {
+        args.get("exclude_from_spam_filter")
+            .and_then(|x| x.as_bool())
+    };
+    let changed = args.get("type").is_some()
+        || args.get("value").is_some()
+        || target.is_some()
+        || args.get("exclude_from_spam_filter").is_some();
+    if !changed {
+        return Err("nothing to change: pass 'type', 'value', 'folder' and/or \
+    'exclude_from_spam_filter'"
+            .to_string());
+    }
+    if existing
+        .iter()
+        .any(|r| r.id != rule_id && r.rule_type == code && r.value == value)
+    {
+        return Err(format!(
+            "Another {} rule for '{value}' already exists",
+            rule_type_name(code)
+        ));
+    }
+
+    let (target_tuple, target_path) = match target {
+        Some((t, p, _)) => (Some(t), Some(p)),
+        None => (None, None),
+    };
+    state
+        .backend
+        .update_inbox_rule(rule_id, Some(code), Some(&value), target_tuple, exclude)
+        .await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "rule_id": rule_id,
+        "now": {
+            "type": rule_type_name(code),
+            "value": value,
+            "target_folder": target_path, // null = unchanged
+            "exclude_from_spam_filter": exclude, // null = unchanged
+        },
+    })))
+}
+
+async fn tool_delete_inbox_rule(state: &McpState, args: &Value) -> Result<String, String> {
+    let rule_id = args
+        .get("rule_id")
+        .and_then(|r| r.as_str())
+        .ok_or_else(|| "requires a 'rule_id' string (from list_inbox_rules)".to_string())?;
+    // Fetch first so the confirmation can say what was deleted.
+    let existing = state.backend.list_inbox_rules().await?;
+    let doomed = existing
+        .iter()
+        .find(|r| r.id == rule_id)
+        .ok_or_else(|| format!("No inbox rule with id {rule_id}. Use list_inbox_rules."))?;
+    let deleted = json!({
+        "type": rule_type_name(&doomed.rule_type),
+        "value": doomed.value,
+    });
+    state.backend.delete_inbox_rule(rule_id).await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "deleted": deleted,
+        "note": "Only the rule was removed; mail it already filed stays where it is.",
+    })))
 }
 
 /// Resolve the `mail_ids` argument (a non-empty string array) to full id
@@ -732,9 +1164,7 @@ async fn resolve_label(state: &McpState, name: &str) -> Result<LabelInfo, String
 }
 
 fn valid_color(c: &str) -> bool {
-    c.len() == 7
-        && c.starts_with('#')
-        && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -866,7 +1296,10 @@ mod tests {
     #[test]
     fn initialize_mentions_writes_only_when_enabled() {
         let off = initialize_result(McpWrite::default());
-        assert!(!off["instructions"].as_str().unwrap().contains("write tools"));
+        assert!(!off["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("write tools"));
         let on = initialize_result(McpWrite {
             apply_label: true,
             ..Default::default()
@@ -889,11 +1322,15 @@ mod tests {
                 "list_unread",
                 "get_message",
                 "list_labels",
+                "list_inbox_rules",
             ]
         );
         // None of the default tools are mutating — no write-ish verbs.
         for n in &names {
-            for bad in ["send", "delete", "move", "trash", "write", "mark", "add", "create", "edit", "remove"] {
+            for bad in [
+                "send", "delete", "move", "trash", "write", "mark", "add", "create", "edit",
+                "remove",
+            ] {
                 assert!(!n.contains(bad), "tool {n} looks like a mutation");
             }
         }
@@ -935,19 +1372,32 @@ mod tests {
         assert!(!mv.contains(&"add_label".to_string()));
         assert!(!mv.contains(&"create_label".to_string()));
         assert!(!mv.contains(&"edit_label".to_string()));
+        assert!(!mv.contains(&"create_inbox_rule".to_string()));
 
-        // Reserved flags unlock nothing yet.
-        let reserved = tool_names(McpWrite {
+        let rules = tool_names(McpWrite {
             inbox_rules: true,
             ..Default::default()
         });
-        assert_eq!(reserved, tool_names(McpWrite::default()));
+        assert!(rules.contains(&"create_inbox_rule".to_string()));
+        assert!(rules.contains(&"edit_inbox_rule".to_string()));
+        assert!(rules.contains(&"delete_inbox_rule".to_string()));
+        assert!(!rules.contains(&"add_label".to_string()));
+        assert!(!rules.contains(&"create_label".to_string()));
+        assert!(!rules.contains(&"edit_label".to_string()));
+        assert!(!rules.contains(&"move_mail".to_string()));
     }
 
     #[test]
     fn write_gate_blocks_disabled_ops_and_passes_reads() {
         let off = McpWrite::default();
-        for read in ["list_folders", "search_messages", "list_unread", "get_message", "list_labels"] {
+        for read in [
+            "list_folders",
+            "search_messages",
+            "list_unread",
+            "get_message",
+            "list_labels",
+            "list_inbox_rules",
+        ] {
             assert!(write_gate(read, off).is_ok(), "{read} must never be gated");
         }
         for (tool, flag) in [
@@ -956,22 +1406,76 @@ mod tests {
             ("create_label", "create_label"),
             ("edit_label", "edit_label"),
             ("move_mail", "move"),
+            ("create_inbox_rule", "inbox_rules"),
+            ("edit_inbox_rule", "inbox_rules"),
+            ("delete_inbox_rule", "inbox_rules"),
         ] {
             let err = write_gate(tool, off).unwrap_err();
-            assert!(err.contains(flag), "error for {tool} should name {flag}: {err}");
+            assert!(
+                err.contains(flag),
+                "error for {tool} should name {flag}: {err}"
+            );
         }
         let all_on = McpWrite {
             apply_label: true,
             create_label: true,
             edit_label: true,
             r#move: true,
-            ..Default::default()
+            inbox_rules: true,
         };
-        for tool in ["add_label", "remove_label", "create_label", "edit_label", "move_mail"] {
+        for tool in [
+            "add_label",
+            "remove_label",
+            "create_label",
+            "edit_label",
+            "move_mail",
+            "create_inbox_rule",
+            "edit_inbox_rule",
+            "delete_inbox_rule",
+        ] {
             assert!(write_gate(tool, all_on).is_ok());
         }
         // Unknown tools pass the gate — they fail later as "Unknown tool".
         assert!(write_gate("no_such_tool", off).is_ok());
+    }
+
+    #[test]
+    fn rule_type_mapping_round_trips() {
+        for (code, name) in INBOX_RULE_TYPES {
+            assert_eq!(rule_type_code(name).unwrap(), code);
+            // The wire code is accepted as input too.
+            assert_eq!(rule_type_code(code).unwrap(), code);
+            assert_eq!(rule_type_name(code), name);
+        }
+        assert!(rule_type_code("smells_like_spam").is_err());
+        // Unknown codes surface raw instead of vanishing.
+        assert_eq!(rule_type_name("9"), "9");
+    }
+
+    #[test]
+    fn rule_value_cleaning_matches_the_client() {
+        // Address types: trimmed + lowercased.
+        assert_eq!(
+            clean_rule_value("0", "  Foo@Example.COM "),
+            "foo@example.com"
+        );
+        // Subject/header types: verbatim, case and spaces preserved.
+        assert_eq!(clean_rule_value("4", " Rechnung 2026 "), " Rechnung 2026 ");
+    }
+
+    #[test]
+    fn rule_value_validation() {
+        // Address rules accept an address, a domain, or a /regex/ …
+        for ok in ["foo@example.com", "example.com", "/.*@ex\\.com/", "/x/gi"] {
+            assert!(validate_rule_value("0", ok).is_ok(), "{ok} should pass");
+        }
+        // … and nothing else.
+        for bad in ["", "not an address", "/broken", "/x/gg", "@nolocal.com"] {
+            assert!(validate_rule_value("0", bad).is_err(), "{bad} should fail");
+        }
+        // Subject rules take any non-empty text.
+        assert!(validate_rule_value("4", "any old text").is_ok());
+        assert!(validate_rule_value("4", "").is_err());
     }
 
     #[test]
@@ -985,6 +1489,20 @@ mod tests {
             MailSetKind::Sent,
         ] {
             assert!(!lossy_move_target(ok), "{ok:?} must be a valid move target");
+        }
+    }
+
+    #[test]
+    fn rules_refuse_only_trash_as_target() {
+        assert!(lossy_rule_target(MailSetKind::Trash));
+        // Spam is a legal rule target (block-sender), unlike for move_mail.
+        for ok in [
+            MailSetKind::Spam,
+            MailSetKind::Inbox,
+            MailSetKind::Archive,
+            MailSetKind::Custom,
+        ] {
+            assert!(!lossy_rule_target(ok), "{ok:?} must be a valid rule target");
         }
     }
 

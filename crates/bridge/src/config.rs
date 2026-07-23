@@ -49,15 +49,18 @@ pub struct McpWrite {
     /// as targets — Tuta auto-empties both, so filing there would be deletion
     /// by another name.
     pub r#move: bool,
-    /// Reserved: manage inbox rules. Not implemented yet — enabling it does
-    /// nothing today.
+    /// Manage inbox rules (`create_inbox_rule`, `edit_inbox_rule`,
+    /// `delete_inbox_rule`). Rules are account settings evaluated by Tuta
+    /// *clients*, not the server. Trash is refused as a target; Spam is
+    /// allowed (block-sender rules, mirroring the official client). Reading
+    /// rules (`list_inbox_rules`) is always on, like the other reads.
     pub inbox_rules: bool,
 }
 
 impl McpWrite {
     /// Is at least one write operation unlocked?
     pub fn any_enabled(self) -> bool {
-        self.apply_label || self.create_label || self.edit_label || self.r#move
+        self.apply_label || self.create_label || self.edit_label || self.r#move || self.inbox_rules
     }
 }
 
@@ -364,14 +367,33 @@ inbox_rules = true
         let cfg = parse_config(toml).unwrap();
         assert!(cfg.mcp_write.r#move);
         assert!(cfg.mcp_write.inbox_rules);
-        // `move` is implemented; `inbox_rules` is still reserved and alone
-        // unlocks no operation.
         assert!(cfg.mcp_write.any_enabled());
-        let reserved_only = McpWrite {
-            inbox_rules: true,
-            ..Default::default()
-        };
-        assert!(!reserved_only.any_enabled());
+        // Every flag counts towards any_enabled on its own.
+        for flags in [
+            McpWrite {
+                apply_label: true,
+                ..Default::default()
+            },
+            McpWrite {
+                create_label: true,
+                ..Default::default()
+            },
+            McpWrite {
+                edit_label: true,
+                ..Default::default()
+            },
+            McpWrite {
+                r#move: true,
+                ..Default::default()
+            },
+            McpWrite {
+                inbox_rules: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(flags.any_enabled());
+        }
+        assert!(!McpWrite::default().any_enabled());
     }
 
     #[test]

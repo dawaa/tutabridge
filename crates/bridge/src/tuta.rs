@@ -9,20 +9,23 @@ use tutasdk::bindings::file_client::{FileClient, FileClientError};
 use tutasdk::bindings::rest_client::RestClient;
 use tutasdk::blobs::blob_facade::FileData;
 use tutasdk::crypto_entity_client::CryptoEntityClient;
-use tutasdk::entities::generated::sys::BlobReferenceTokenWrapper;
+use tutasdk::entities::generated::sys::{BlobReferenceTokenWrapper, RootInstance};
 use tutasdk::entities::generated::tutanota::{
     ApplyLabelServicePostIn, AttachmentKeyData, ConversationEntry, DraftAttachment,
-    DraftCreateData, DraftData, DraftRecipient, Mail, MailBox, MailDetails, MailDetailsBlob,
-    MailSet, MailSetEntry, ManageLabelServiceLabelData, ManageLabelServicePostIn,
-    NewDraftAttachment, SendDraftData, SendDraftParameters, TutanotaFile,
+    DraftCreateData, DraftData, DraftRecipient, InboxRule, Mail, MailBox, MailDetails,
+    MailDetailsBlob, MailSet, MailSetEntry, ManageLabelServiceLabelData, ManageLabelServicePostIn,
+    NewDraftAttachment, SendDraftData, SendDraftParameters, TutanotaFile, TutanotaProperties,
 };
+use tutasdk::entities::Entity;
 use tutasdk::folder_system::{FolderSystem, MailSetKind};
 use tutasdk::services::generated::tutanota::{
     ApplyLabelService, DraftService, ManageLabelService, SendDraftService,
 };
 use tutasdk::services::ExtraServiceParams;
 use tutasdk::tutanota_constants::ArchiveDataType;
-use tutasdk::{ApiCallError, CustomId, IdTupleGenerated, ListLoadDirection, LoggedInSdk, Sdk};
+use tutasdk::{
+    ApiCallError, CustomId, IdTupleCustom, IdTupleGenerated, ListLoadDirection, LoggedInSdk, Sdk,
+};
 
 use crate::config::Config;
 use crate::mail::ParsedMessage;
@@ -71,6 +74,24 @@ impl LabelInfo {
             element_id: tutasdk::GeneratedId(self.id.clone()),
         }
     }
+}
+
+/// An inbox rule as stored in the account's `TutanotaProperties`. Rules are
+/// aggregates on that one settings entity, not standalone entities — every
+/// mutation is a read-modify-write of the whole rule list. NOTE: Tuta
+/// evaluates inbox rules in the *client* (`InboxRuleHandler.ts`); the server
+/// only stores them, so a rule written here does nothing until a real Tuta
+/// client is running.
+#[derive(Clone, Debug)]
+pub struct InboxRuleInfo {
+    /// Aggregate custom id — the stable handle for edit/delete.
+    pub id: String,
+    /// Wire rule type, `"0"`…`"5"` (`InboxRuleType` in the TS client).
+    pub rule_type: String,
+    pub value: String,
+    /// Target folder `MailSet` element id (pairs with `FolderInfo.id`).
+    pub target_folder_id: String,
+    pub exclude_from_spam_filter: bool,
 }
 
 #[async_trait::async_trait]
@@ -155,6 +176,43 @@ pub trait MailBackend: Send + Sync {
         _color: Option<&str>,
     ) -> Result<(), String> {
         Err("labels not supported by this backend".to_string())
+    }
+
+    // Inbox-rule operations, defaulted like the label ops. All of them work on
+    // the account's single `TutanotaProperties` entity.
+
+    /// Enumerate the account's inbox rules, in their stored (= evaluation)
+    /// order.
+    async fn list_inbox_rules(&self) -> Result<Vec<InboxRuleInfo>, String> {
+        Err("inbox rules not supported by this backend".to_string())
+    }
+    /// Append a new inbox rule. `rule_type` is the wire code (`"0"`…`"5"`);
+    /// the caller validates type, value and target beforehand.
+    async fn create_inbox_rule(
+        &self,
+        _rule_type: &str,
+        _value: &str,
+        _target: IdTupleGenerated,
+        _exclude_from_spam_filter: bool,
+    ) -> Result<(), String> {
+        Err("inbox rules not supported by this backend".to_string())
+    }
+    /// Change fields of the rule with aggregate id `rule_id`. `None` keeps the
+    /// current value.
+    async fn update_inbox_rule(
+        &self,
+        _rule_id: &str,
+        _rule_type: Option<&str>,
+        _value: Option<&str>,
+        _target: Option<IdTupleGenerated>,
+        _exclude_from_spam_filter: Option<bool>,
+    ) -> Result<(), String> {
+        Err("inbox rules not supported by this backend".to_string())
+    }
+    /// Remove the rule with aggregate id `rule_id`. Removes the rule only —
+    /// mail already filed by it stays where it is.
+    async fn delete_inbox_rule(&self, _rule_id: &str) -> Result<(), String> {
+        Err("inbox rules not supported by this backend".to_string())
     }
 }
 
@@ -354,6 +412,45 @@ impl TutaSession {
 
     fn crypto_client(&self) -> Arc<CryptoEntityClient> {
         self.logged_in.mail_facade().get_crypto_entity_client()
+    }
+
+    /// Load the account's `TutanotaProperties` (the settings entity carrying
+    /// the inbox rules) via its user-group root instance, mirroring the TS
+    /// `loadRoot(TutanotaPropertiesTypeRef, userGroupId)`.
+    async fn load_tutanota_properties(&self) -> Result<TutanotaProperties, String> {
+        let entity_client = self.logged_in.get_entity_client();
+        let type_model = entity_client
+            .resolve_client_type_ref(&TutanotaProperties::type_ref())
+            .map_err(|e| format!("No type model for TutanotaProperties: {e}"))?;
+        let root_id = IdTupleCustom {
+            list_id: self.logged_in.get_user_group_id(),
+            element_id: type_model.root_id.clone(),
+        };
+        let root: RootInstance = self
+            .crypto_client()
+            .load::<RootInstance, IdTupleCustom>(&root_id)
+            .await
+            .map_err(|e| format!("Loading TutanotaProperties root: {e}"))?;
+        self.crypto_client()
+            .load::<TutanotaProperties, tutasdk::GeneratedId>(&root.reference)
+            .await
+            .map_err(|e| format!("Loading TutanotaProperties: {e}"))
+    }
+
+    /// Read-modify-write of the inbox-rule list: load `TutanotaProperties`,
+    /// let `mutate` change `inboxRules`, PUT the whole entity back (the same
+    /// thing the official client's rule dialog does). `mutate` returns an
+    /// error to abort without writing.
+    async fn mutate_inbox_rules(
+        &self,
+        mutate: impl FnOnce(&mut Vec<InboxRule>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut props = self.load_tutanota_properties().await?;
+        mutate(&mut props.inboxRules)?;
+        self.crypto_client()
+            .update_instance(props)
+            .await
+            .map_err(|e| format!("Updating TutanotaProperties: {e}"))
     }
 
     async fn load_mail_ids_for_folder_impl(
@@ -1338,6 +1435,86 @@ impl MailBackend for TutaSession {
             .update_instance(set)
             .await
             .map_err(|e| format!("{e}"))
+    }
+
+    async fn list_inbox_rules(&self) -> Result<Vec<InboxRuleInfo>, String> {
+        let props = self.load_tutanota_properties().await?;
+        Ok(props
+            .inboxRules
+            .iter()
+            .map(|r| InboxRuleInfo {
+                id: r._id.as_ref().map(|i| i.0.clone()).unwrap_or_default(),
+                rule_type: r.r#type.clone(),
+                value: r.value.clone(),
+                target_folder_id: r.targetFolder.element_id.to_string(),
+                exclude_from_spam_filter: r.excludeFromSpamFilter.unwrap_or(false),
+            })
+            .collect())
+    }
+
+    async fn create_inbox_rule(
+        &self,
+        rule_type: &str,
+        value: &str,
+        target: IdTupleGenerated,
+        exclude_from_spam_filter: bool,
+    ) -> Result<(), String> {
+        let rule = InboxRule {
+            // Left empty: the SDK assigns a random aggregate id on encrypt.
+            _id: None,
+            r#type: rule_type.to_string(),
+            value: value.to_string(),
+            excludeFromSpamFilter: Some(exclude_from_spam_filter),
+            targetFolder: target,
+            _errors: Default::default(),
+        };
+        self.mutate_inbox_rules(move |rules| {
+            rules.push(rule);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_inbox_rule(
+        &self,
+        rule_id: &str,
+        rule_type: Option<&str>,
+        value: Option<&str>,
+        target: Option<IdTupleGenerated>,
+        exclude_from_spam_filter: Option<bool>,
+    ) -> Result<(), String> {
+        self.mutate_inbox_rules(|rules| {
+            let rule = rules
+                .iter_mut()
+                .find(|r| r._id.as_ref().is_some_and(|i| i.0 == rule_id))
+                .ok_or_else(|| format!("No inbox rule with id {rule_id}"))?;
+            if let Some(t) = rule_type {
+                rule.r#type = t.to_string();
+            }
+            if let Some(v) = value {
+                rule.value = v.to_string();
+            }
+            if let Some(f) = target {
+                rule.targetFolder = f;
+            }
+            if let Some(x) = exclude_from_spam_filter {
+                rule.excludeFromSpamFilter = Some(x);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_inbox_rule(&self, rule_id: &str) -> Result<(), String> {
+        self.mutate_inbox_rules(|rules| {
+            let before = rules.len();
+            rules.retain(|r| !r._id.as_ref().is_some_and(|i| i.0 == rule_id));
+            if rules.len() == before {
+                return Err(format!("No inbox rule with id {rule_id}"));
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
