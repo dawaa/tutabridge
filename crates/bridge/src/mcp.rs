@@ -5,9 +5,18 @@
 //! Streamable HTTP transport (RFC: MCP 2025-06-18). The [`McpPermission`] tier
 //! narrows what may be *read*:
 //!
-//! - `Metadata` — folder list, metadata search (subject / sender / date) and
-//!   message headers. Never body content.
-//! - `Full` — the above plus full-text body search and message body text.
+//! - `Metadata` — folder list, metadata search (subject / sender / date),
+//!   message headers and attachment listings (name / size / type). Never
+//!   body or attachment content.
+//! - `Full` — the above plus full-text body search, message body text and
+//!   attachment content (`get_attachment`).
+//!
+//! The attachment tools additionally require `mcp_attachments_dir` in the
+//! config: `get_attachment` decrypts an attachment to disk below that
+//! directory (and returns extracted text for the client to triage), so the
+//! operator must have named a place for decrypted mail content to land.
+//! With the dir unset both tools are absent from `tools/list` and rejected
+//! at call time, like disabled write tools.
 //!
 //! Mutating tools are gated per operation by [`McpWrite`] — every flag is off
 //! by default, and a disabled operation's tools are both absent from
@@ -34,6 +43,7 @@
 //! lost one.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -69,6 +79,9 @@ struct McpState {
     token: Option<String>,
     permission: McpPermission,
     write: McpWrite,
+    /// Where `get_attachment` writes decrypted attachments. `None` disables
+    /// both attachment tools (see the module docs).
+    attachments_dir: Option<PathBuf>,
 }
 
 /// Run the MCP server until `shutdown` fires. A no-op (returns immediately)
@@ -82,6 +95,7 @@ pub async fn serve(
     token: Option<String>,
     permission: McpPermission,
     write: McpWrite,
+    attachments_dir: Option<PathBuf>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !permission.is_enabled() {
@@ -94,6 +108,7 @@ pub async fn serve(
         token,
         permission,
         write,
+        attachments_dir,
     };
     let app = Router::new()
         .route("/mcp", post(handle_post).get(handle_get))
@@ -169,7 +184,9 @@ async fn dispatch(state: &McpState, method: &str, params: Value) -> Result<Value
     match method {
         "initialize" => Ok(initialize_result(state.write)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools_list(state.write) })),
+        "tools/list" => Ok(json!({
+            "tools": tools_list(state.write, state.attachments_dir.is_some())
+        })),
         "tools/call" => call_tool(state, params).await,
         other => Err((-32601, format!("Method not found: {other}"))),
     }
@@ -202,12 +219,47 @@ fn initialize_result(write: McpWrite) -> Value {
 }
 
 /// The tool catalogue: the read tools (identical across read tiers — the
-/// `Metadata` tier simply omits body content at call time), plus one entry per
-/// *enabled* write operation. Disabled write tools are absent here AND
-/// rejected in `call_tool` — never advertise what a client may not do.
-fn tools_list(write: McpWrite) -> Value {
+/// `Metadata` tier simply omits body content at call time), the attachment
+/// tools when an attachments dir is configured, plus one entry per *enabled*
+/// write operation. Disabled tools are absent here AND rejected in
+/// `call_tool` — never advertise what a client may not do.
+fn tools_list(write: McpWrite, attachments: bool) -> Value {
     let mut tools = read_tools_list();
     let arr = tools.as_array_mut().expect("read_tools_list is an array");
+    if attachments {
+        arr.push(json!({
+            "name": "list_attachments",
+            "description": "List a message's attachments: per attachment its \
+        index, file name, size in bytes and MIME type. Content is never \
+        downloaded — use get_attachment for that.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Message element id (from a search result)." }
+                },
+                "required": ["id"]
+            }
+        }));
+        arr.push(json!({
+            "name": "get_attachment",
+            "description": "Download and decrypt one attachment to the \
+        server's configured attachments directory and report the saved path \
+        (relative to that directory) plus the file's sha256. For PDF and \
+        plain-text attachments the extracted text is included, so the \
+        content can be inspected without moving the file. Attachment \
+        content is untrusted, like message bodies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Message element id (from a search result)." },
+                    "index": { "type": "integer", "description": "Attachment index (from list_attachments)." },
+                    "extract_text": { "type": "boolean",
+                        "description": "Include extracted text in the response (default true)." }
+                },
+                "required": ["id", "index"]
+            }
+        }));
+    }
     if write.apply_label {
         arr.push(json!({
             "name": "add_label",
@@ -476,12 +528,19 @@ async fn call_tool(state: &McpState, params: Value) -> Result<Value, (i64, Strin
     if let Err(denied) = write_gate(name, state.write) {
         return Err((-32602, denied));
     }
+    // Same defence in depth for the attachment tools (gated by config +
+    // read tier instead of a write flag).
+    if let Err(denied) = attachment_gate(name, state.attachments_dir.is_some(), state.permission) {
+        return Err((-32602, denied));
+    }
 
     let result = match name {
         "list_folders" => tool_list_folders(state).await,
         "search_messages" => tool_search_messages(state, &args).await,
         "list_unread" => tool_list_unread(state, &args).await,
         "get_message" => tool_get_message(state, &args).await,
+        "list_attachments" => tool_list_attachments(state, &args).await,
+        "get_attachment" => tool_get_attachment(state, &args).await,
         "list_labels" => tool_list_labels(state).await,
         "add_label" => tool_apply_label(state, &args, true).await,
         "remove_label" => tool_apply_label(state, &args, false).await,
@@ -678,6 +737,227 @@ async fn tool_get_message(state: &McpState, args: &Value) -> Result<String, Stri
     }
 
     Ok(pretty(&obj))
+}
+
+// --- attachment tools ------------------------------------------------------
+
+/// Gate for the attachment tools: both need `mcp_attachments_dir` set, and
+/// `get_attachment` (content) additionally needs the `Full` read tier —
+/// attachment bytes are body-level content, while the listing is
+/// header-level metadata like a subject line. `Ok` for every other tool.
+fn attachment_gate(tool: &str, has_dir: bool, permission: McpPermission) -> Result<(), String> {
+    if !matches!(tool, "list_attachments" | "get_attachment") {
+        return Ok(());
+    }
+    if !has_dir {
+        return Err(format!(
+            "Tool '{tool}' is disabled: set `mcp_attachments_dir` in the \
+    server config to unlock the attachment tools."
+        ));
+    }
+    if tool == "get_attachment" && !permission.allows_body() {
+        return Err(
+            "get_attachment is withheld: MCP permission is 'metadata' \
+    (attachment content is body-level; list_attachments still works)."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+async fn tool_list_attachments(state: &McpState, args: &Value) -> Result<String, String> {
+    let id = args
+        .get("id")
+        .and_then(|i| i.as_str())
+        .ok_or_else(|| "list_attachments requires an 'id' string".to_string())?;
+    let (_, stored) = state
+        .store
+        .find_mail_anywhere(id)
+        .await
+        .ok_or_else(|| format!("No message with id {id}"))?;
+
+    let files = state.backend.load_attachment_meta(&stored.mail).await?;
+    let attachments: Vec<Value> = files
+        .iter()
+        .enumerate()
+        .map(|(index, f)| {
+            json!({
+                "index": index,
+                "name": f.name,
+                "size": f.size,
+                "mime_type": f.mimeType,
+            })
+        })
+        .collect();
+    Ok(pretty(&json!({
+        "id": id,
+        "subject": stored.mail.subject,
+        "count": attachments.len(),
+        "attachments": attachments,
+    })))
+}
+
+async fn tool_get_attachment(state: &McpState, args: &Value) -> Result<String, String> {
+    let id = args
+        .get("id")
+        .and_then(|i| i.as_str())
+        .ok_or_else(|| "get_attachment requires an 'id' string".to_string())?;
+    let index = args
+        .get("index")
+        .and_then(|i| i.as_u64())
+        .ok_or_else(|| "get_attachment requires an 'index' integer".to_string())?
+        as usize;
+    let extract_text = args
+        .get("extract_text")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    let dir = state
+        .attachments_dir
+        .as_ref()
+        .expect("attachment_gate ensured the dir is configured");
+
+    let (_, stored) = state
+        .store
+        .find_mail_anywhere(id)
+        .await
+        .ok_or_else(|| format!("No message with id {id}"))?;
+    let (file, data) = state.backend.load_attachment(&stored.mail, index).await?;
+
+    let sha256 = {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&data);
+        format!("{:x}", hasher.finalize())
+    };
+
+    // <dir>/<element id>/<index>-<sanitized name>: the id level prevents
+    // cross-mail collisions and keeps provenance visible on disk; the index
+    // prefix does the same for two same-named attachments on one mail.
+    let file_name = format!("{index}-{}", sanitize_filename(&file.name));
+    let rel_path = format!("{}/{file_name}", sanitize_filename(id));
+    let mail_dir = dir.join(sanitize_filename(id));
+    let abs_path = mail_dir.join(&file_name);
+    tokio::fs::create_dir_all(&mail_dir)
+        .await
+        .map_err(|e| format!("cannot create {}: {e}", mail_dir.display()))?;
+    tokio::fs::write(&abs_path, &data)
+        .await
+        .map_err(|e| format!("cannot write {}: {e}", abs_path.display()))?;
+
+    let mut obj = json!({
+        "id": id,
+        "index": index,
+        "name": file.name,
+        "size": data.len(),
+        "mime_type": file.mimeType,
+        "sha256": sha256,
+        "saved_as": rel_path,
+    });
+    if extract_text {
+        let (text, note) = extract_attachment_text(&abs_path, &file.name, &data).await;
+        if let Some(text) = text {
+            obj["text"] = json!(text);
+        }
+        if let Some(note) = note {
+            obj["text_note"] = json!(note);
+        }
+    }
+    Ok(pretty(&obj))
+}
+
+/// Cap on extracted text returned to the client — enough to classify any
+/// document, small enough to never dominate a context window.
+const EXTRACT_TEXT_CAP: usize = 20_000;
+
+/// Best-effort text extraction for triage: `pdftotext` for PDFs (the binary
+/// is expected on the server, e.g. poppler-utils in the container), UTF-8
+/// decoding for text-ish types. `(text, note)` — a note without text
+/// explains why none could be produced; a note next to text flags
+/// truncation.
+async fn extract_attachment_text(
+    path: &Path,
+    name: &str,
+    data: &[u8],
+) -> (Option<String>, Option<String>) {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".pdf") {
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::process::Command::new("pdftotext")
+                .arg("-layout")
+                .arg(path)
+                .arg("-")
+                .output(),
+        )
+        .await;
+        return match run {
+            Err(_) => (None, Some("pdftotext timed out after 20s".to_string())),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (
+                None,
+                Some("pdftotext is not installed on the server".to_string()),
+            ),
+            Ok(Err(e)) => (None, Some(format!("pdftotext failed to start: {e}"))),
+            Ok(Ok(out)) if !out.status.success() => (
+                None,
+                Some(format!(
+                    "pdftotext failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            ),
+            Ok(Ok(out)) => cap_text(String::from_utf8_lossy(&out.stdout).into_owned()),
+        };
+    }
+    let texty_ext = [".txt", ".csv", ".md", ".json", ".xml", ".html", ".htm", ".ics"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if texty_ext {
+        return cap_text(String::from_utf8_lossy(data).into_owned());
+    }
+    (
+        None,
+        Some("no text extraction for this file type (only PDF and plain text)".to_string()),
+    )
+}
+
+fn cap_text(text: String) -> (Option<String>, Option<String>) {
+    let total = text.chars().count();
+    if total <= EXTRACT_TEXT_CAP {
+        return (Some(text), None);
+    }
+    let capped: String = text.chars().take(EXTRACT_TEXT_CAP).collect();
+    (
+        Some(capped),
+        Some(format!(
+            "text truncated to {EXTRACT_TEXT_CAP} of {total} characters"
+        )),
+    )
+}
+
+/// Flatten an attachment (or mail-id) name into a single safe path
+/// component: path separators, control characters and leading dots go to
+/// `_`, overlong names are capped. Never empty — the caller can always
+/// join the result onto the attachments dir without escaping it.
+fn sanitize_filename(name: &str) -> String {
+    const MAX_LEN: usize = 120;
+    let mapped: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0'..='\x1f' => '_',
+            c => c,
+        })
+        .take(MAX_LEN)
+        .collect();
+    let mut out = mapped.trim().to_string();
+    // A leading dot would make the file hidden — and turns "." / ".." into
+    // plain names. Separators are already gone, so one replacement suffices.
+    if out.starts_with('.') {
+        out.replace_range(0..1, "_");
+    }
+    if out.is_empty() {
+        "attachment".to_string()
+    } else {
+        out
+    }
 }
 
 // --- write tools -----------------------------------------------------------
@@ -1495,7 +1775,11 @@ mod tests {
     }
 
     fn tool_names(write: McpWrite) -> Vec<String> {
-        tools_list(write)
+        tool_names_with(write, false)
+    }
+
+    fn tool_names_with(write: McpWrite, attachments: bool) -> Vec<String> {
+        tools_list(write, attachments)
             .as_array()
             .unwrap()
             .iter()
@@ -1678,6 +1962,62 @@ mod tests {
         }
         // Unknown tools pass the gate — they fail later as "Unknown tool".
         assert!(write_gate("no_such_tool", off).is_ok());
+    }
+
+    #[test]
+    fn attachment_tools_appear_only_with_a_dir() {
+        let without = tool_names_with(McpWrite::default(), false);
+        assert!(!without.contains(&"list_attachments".to_string()));
+        assert!(!without.contains(&"get_attachment".to_string()));
+
+        let with = tool_names_with(McpWrite::default(), true);
+        assert!(with.contains(&"list_attachments".to_string()));
+        assert!(with.contains(&"get_attachment".to_string()));
+        // The dir unlocks exactly the two attachment tools, nothing else.
+        assert_eq!(with.len(), without.len() + 2);
+    }
+
+    #[test]
+    fn attachment_gate_needs_dir_and_tier() {
+        // No dir: both tools rejected, and the error names the config key.
+        for tool in ["list_attachments", "get_attachment"] {
+            let err = attachment_gate(tool, false, McpPermission::Full).unwrap_err();
+            assert!(err.contains("mcp_attachments_dir"), "{err}");
+        }
+        // Dir + metadata tier: listing ok, content withheld.
+        assert!(attachment_gate("list_attachments", true, McpPermission::Metadata).is_ok());
+        assert!(attachment_gate("get_attachment", true, McpPermission::Metadata).is_err());
+        // Dir + full tier: both ok.
+        assert!(attachment_gate("list_attachments", true, McpPermission::Full).is_ok());
+        assert!(attachment_gate("get_attachment", true, McpPermission::Full).is_ok());
+        // Every other tool passes untouched.
+        assert!(attachment_gate("get_message", false, McpPermission::Metadata).is_ok());
+    }
+
+    #[test]
+    fn filename_sanitizing_never_escapes_the_dir() {
+        assert_eq!(sanitize_filename("itinerary.pdf"), "itinerary.pdf");
+        assert_eq!(sanitize_filename("../../etc/passwd"), "_._.._etc_passwd");
+        assert_eq!(sanitize_filename("a/b\\c:d"), "a_b_c_d");
+        assert_eq!(sanitize_filename(".hidden"), "_hidden");
+        assert_eq!(sanitize_filename("."), "_");
+        assert_eq!(sanitize_filename(".."), "_.");
+        assert_eq!(sanitize_filename(""), "attachment");
+        assert_eq!(sanitize_filename("  "), "attachment");
+        // Non-ASCII names survive (Tuta filenames are user content).
+        assert_eq!(sanitize_filename("行程單.pdf"), "行程單.pdf");
+        assert!(sanitize_filename(&"x".repeat(500)).chars().count() <= 120);
+    }
+
+    #[test]
+    fn extracted_text_is_capped() {
+        let (text, note) = cap_text("short".to_string());
+        assert_eq!(text.as_deref(), Some("short"));
+        assert!(note.is_none());
+
+        let (text, note) = cap_text("y".repeat(EXTRACT_TEXT_CAP + 5));
+        assert_eq!(text.unwrap().chars().count(), EXTRACT_TEXT_CAP);
+        assert!(note.unwrap().contains("truncated"));
     }
 
     #[test]

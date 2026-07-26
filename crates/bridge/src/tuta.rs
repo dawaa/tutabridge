@@ -154,6 +154,23 @@ pub trait MailBackend: Send + Sync {
     /// per-mail (no partial returns): if any one attachment fails the whole
     /// call returns `Err` so the caller can decide to retry the prefetch.
     async fn load_attachments(&self, mail: &Mail) -> Result<Vec<(TutanotaFile, Vec<u8>)>, String>;
+    /// Load only the `TutanotaFile` entities (name, size, mimeType) of every
+    /// attachment of `mail` — no blob download. Same order and all-or-nothing
+    /// error contract as [`Self::load_attachments`]. Defaulted like the other
+    /// optional ops so test doubles need not implement it.
+    async fn load_attachment_meta(&self, _mail: &Mail) -> Result<Vec<TutanotaFile>, String> {
+        Err("attachments not supported by this backend".to_string())
+    }
+    /// Load and decrypt a single attachment of `mail`, addressed by its
+    /// position in `mail.attachments` (the order `load_attachment_meta`
+    /// reports).
+    async fn load_attachment(
+        &self,
+        _mail: &Mail,
+        _index: usize,
+    ) -> Result<(TutanotaFile, Vec<u8>), String> {
+        Err("attachments not supported by this backend".to_string())
+    }
     /// Enumerate all mail folders (system + custom, with hierarchy).
     async fn list_folders(&self) -> Result<Vec<FolderInfo>, String>;
     async fn set_unread_status(
@@ -1272,6 +1289,55 @@ impl MailBackend for TutaSession {
         self.load_attachments_impl(mail)
             .await
             .map_err(|e| format!("{e}"))
+    }
+
+    async fn load_attachment_meta(&self, mail: &Mail) -> Result<Vec<TutanotaFile>, String> {
+        if mail.attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Self-send fast path, mirroring `load_attachments_impl`: the server
+        // never populates a self-send's File entities, but the cache holds
+        // everything metadata needs.
+        if let Some(cached) = self.try_self_send_cache(mail).await {
+            return Ok(cached.into_iter().map(|(file, _)| file).collect());
+        }
+        let mut out: Vec<TutanotaFile> = Vec::with_capacity(mail.attachments.len());
+        for file_id in &mail.attachments {
+            out.push(
+                self.load_file_with_retry(file_id)
+                    .await
+                    .map_err(|e| format!("{e}"))?,
+            );
+        }
+        Ok(out)
+    }
+
+    async fn load_attachment(
+        &self,
+        mail: &Mail,
+        index: usize,
+    ) -> Result<(TutanotaFile, Vec<u8>), String> {
+        let count = mail.attachments.len();
+        let file_id = mail
+            .attachments
+            .get(index)
+            .ok_or_else(|| format!("attachment index {index} out of range (mail has {count})"))?;
+        if let Some(mut cached) = self.try_self_send_cache(mail).await {
+            if index < cached.len() {
+                return Ok(cached.swap_remove(index));
+            }
+        }
+        let file = self
+            .load_file_with_retry(file_id)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let data = self
+            .logged_in
+            .mail_facade()
+            .load_file_attachment_data(&file)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        Ok((file, data))
     }
 
     async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {

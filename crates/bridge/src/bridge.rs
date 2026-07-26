@@ -255,6 +255,7 @@ impl BridgeHandle {
         let mcp_bind = config.mcp_bind.clone();
         let mcp_permission = config.mcp_permission;
         let mcp_write = config.mcp_write;
+        let mcp_attachments_dir = config.mcp_attachments_dir.clone();
         // A bad [forwarding] table disables forwarding loudly but must not
         // take the whole bridge down with it — IMAP/SMTP/MCP keep running.
         let forwarding = match config::validate_forwarding(&config.forwarding) {
@@ -420,6 +421,7 @@ impl BridgeHandle {
                 pw.clone(),
                 mcp_permission,
                 mcp_write,
+                mcp_attachments_dir,
                 shutdown_sync_rx.clone(),
             ));
             let mut smtp_handle =

@@ -29,6 +29,14 @@ pub struct Config {
     /// each operation must be enabled individually (`[mcp_write]` table).
     #[serde(default)]
     pub mcp_write: McpWrite,
+    /// Directory the MCP attachment tools save decrypted attachments into.
+    /// Unset (the default) means `list_attachments` / `get_attachment` are
+    /// not offered at all. Every file `get_attachment` writes below this
+    /// directory is decrypted mail content at rest — point it somewhere
+    /// with appropriate protections (and mount it into the container when
+    /// running dockerized).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_attachments_dir: Option<PathBuf>,
     /// Alias→target forwarding (`[forwarding]` table): new inbound mail
     /// addressed to an alias key is re-sent to its target address, From =
     /// the alias, Reply-To = the original sender. Config-file only — no MCP
@@ -184,6 +192,7 @@ impl Default for Config {
             mcp_port: default_mcp_port(),
             mcp_bind: default_mcp_bind(),
             mcp_write: McpWrite::default(),
+            mcp_attachments_dir: None,
             forwarding: HashMap::new(),
         }
     }
@@ -341,6 +350,7 @@ smtp_port = 1025
                 apply_label: true,
                 ..Default::default()
             },
+            mcp_attachments_dir: Some(PathBuf::from("/tmp/attachments")),
             forwarding: HashMap::from([(
                 "svc@thelad.example".to_string(),
                 "target@example.com".to_string(),
@@ -378,6 +388,26 @@ mcp_port = 9999
         assert!(cfg.mcp_permission.is_enabled());
         assert!(!cfg.mcp_permission.allows_body());
         assert_eq!(cfg.mcp_port, 9999);
+    }
+
+    #[test]
+    fn test_mcp_attachments_dir_defaults_off_and_parses() {
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert_eq!(cfg.mcp_attachments_dir, None);
+
+        let toml = r#"
+email = "test@tuta.com"
+imap_port = 1143
+smtp_port = 1025
+mcp_attachments_dir = "/attachments"
+"#;
+        let cfg = parse_config(toml).unwrap();
+        assert_eq!(cfg.mcp_attachments_dir, Some(PathBuf::from("/attachments")));
     }
 
     #[test]

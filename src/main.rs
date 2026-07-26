@@ -250,6 +250,7 @@ async fn main() -> anyhow::Result<()> {
         pw.clone(),
         cfg.mcp_permission,
         cfg.mcp_write,
+        cfg.mcp_attachments_dir.clone(),
         shutdown_rx.clone(),
     ));
     let smtp_handle = tokio::spawn(smtp::serve(cfg.smtp_port, backend.clone(), smtp_tls, pw));

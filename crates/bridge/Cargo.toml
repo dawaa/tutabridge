@@ -23,6 +23,9 @@ rcgen = "0.13"
 
 # Read-only MCP server (HTTP, localhost). Pure-Rust, builds on every target.
 axum = "0.7"
+# Checksums for get_attachment (ledger/dedup on the client side). Already in
+# the tree via the SDK.
+sha2 = "0.10"
 
 crypto-primitives = { path = "../../tuta-repo/tuta-sdk/rust/crypto-primitives" }
 
