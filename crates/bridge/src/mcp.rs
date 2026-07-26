@@ -464,7 +464,8 @@ fn read_tools_list() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "Text to search for." },
                     "folder": { "type": "string", "description": "Optional folder path to restrict to, e.g. INBOX." },
-                    "limit": { "type": "integer", "description": "Max results (default 20, max 100)." }
+                    "limit": { "type": "integer", "description": "Max results (default 20, max 100)." },
+                    "offset": { "type": "integer", "description": "Skip this many results (newest first) before returning; page with offset=0,100,200… (default 0)." }
                 },
                 "required": ["query"]
             }
@@ -634,7 +635,8 @@ async fn tool_search_messages(state: &McpState, args: &Value) -> Result<String, 
 
     hits.sort_by_key(|(sm, _, _)| std::cmp::Reverse(sm.mail.receivedDate.as_millis()));
     let total = hits.len();
-    hits.truncate(limit);
+    let offset = parse_offset(args.get("offset"));
+    let hits: Vec<_> = hits.into_iter().skip(offset).take(limit).collect();
 
     let results: Vec<Value> = hits
         .iter()
@@ -647,6 +649,7 @@ async fn tool_search_messages(state: &McpState, args: &Value) -> Result<String, 
 
     Ok(pretty(&json!({
         "query": query,
+        "offset": offset,
         "total_matches": total,
         "returned": results.len(),
         "body_search": state.permission.allows_body(),
@@ -1709,6 +1712,12 @@ fn clamp_limit(v: Option<&Value>) -> usize {
     v.and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100) as usize
 }
 
+/// Result-list offset for paging (`search_messages`): skipped before `limit`
+/// is applied, newest-first. Absent, non-integer or negative all mean 0.
+fn parse_offset(v: Option<&Value>) -> usize {
+    v.and_then(|v| v.as_u64()).unwrap_or(0) as usize
+}
+
 fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
@@ -2127,5 +2136,13 @@ mod tests {
         assert_eq!(clamp_limit(Some(&json!(5))), 5);
         assert_eq!(clamp_limit(Some(&json!(9999))), 100);
         assert_eq!(clamp_limit(Some(&json!(0))), 1);
+    }
+
+    #[test]
+    fn parse_offset_bounds() {
+        assert_eq!(parse_offset(None), 0);
+        assert_eq!(parse_offset(Some(&json!(250))), 250);
+        assert_eq!(parse_offset(Some(&json!(-3))), 0);
+        assert_eq!(parse_offset(Some(&json!("x"))), 0);
     }
 }
