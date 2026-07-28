@@ -1,4 +1,4 @@
 [submodule "tuta-repo"]
 	path = tuta-repo
 	url = https://github.com/dawaa/tutanota.git
-	branch = sdk-load-all-folders
+	branch = tutabridge-integration
