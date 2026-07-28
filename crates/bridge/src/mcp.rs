@@ -119,13 +119,14 @@ pub async fn serve(
         "MCP server listening on http://{bind}:{port}/mcp (read tier={permission:?}, write={})",
         if write.any_enabled() {
             format!(
-                "[apply_label={} create_label={} edit_label={} move={} inbox_rules={} aliases={}]",
+                "[apply_label={} create_label={} edit_label={} move={} inbox_rules={} aliases={} mark_read={}]",
                 write.apply_label,
                 write.create_label,
                 write.edit_label,
                 write.r#move,
                 write.inbox_rules,
-                write.aliases
+                write.aliases,
+                write.mark_read
             )
         } else {
             "off".to_string()
@@ -286,6 +287,33 @@ fn tools_list(write: McpWrite, attachments: bool) -> Value {
                     "label": { "type": "string", "description": "Exact label name." }
                 },
                 "required": ["mail_ids", "label"]
+            }
+        }));
+    }
+    if write.mark_read {
+        arr.push(json!({
+            "name": "mark_read",
+            "description": "Mark one or more messages as read. Server-side, \
+        so every Tuta client reflects it; mark_unread reverses it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mail_ids": { "type": "array", "items": { "type": "string" },
+                        "description": "Message element ids (from search results)." }
+                },
+                "required": ["mail_ids"]
+            }
+        }));
+        arr.push(json!({
+            "name": "mark_unread",
+            "description": "Mark one or more messages as unread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mail_ids": { "type": "array", "items": { "type": "string" },
+                        "description": "Message element ids (from search results)." }
+                },
+                "required": ["mail_ids"]
             }
         }));
     }
@@ -545,6 +573,8 @@ async fn call_tool(state: &McpState, params: Value) -> Result<Value, (i64, Strin
         "list_labels" => tool_list_labels(state).await,
         "add_label" => tool_apply_label(state, &args, true).await,
         "remove_label" => tool_apply_label(state, &args, false).await,
+        "mark_read" => tool_set_unread_status(state, &args, false).await,
+        "mark_unread" => tool_set_unread_status(state, &args, true).await,
         "create_label" => tool_create_label(state, &args).await,
         "edit_label" => tool_edit_label(state, &args).await,
         "move_mail" => tool_move_mail(state, &args).await,
@@ -969,6 +999,7 @@ fn sanitize_filename(name: &str) -> String {
 fn write_gate(tool: &str, write: McpWrite) -> Result<(), String> {
     let (flag_name, enabled) = match tool {
         "add_label" | "remove_label" => ("apply_label", write.apply_label),
+        "mark_read" | "mark_unread" => ("mark_read", write.mark_read),
         "create_label" => ("create_label", write.create_label),
         "edit_label" => ("edit_label", write.edit_label),
         "move_mail" => ("move", write.r#move),
@@ -1024,6 +1055,22 @@ async fn tool_apply_label(state: &McpState, args: &Value, add: bool) -> Result<S
         "label": label.name,
         "mails": n,
         "action": if add { "added" } else { "removed" },
+    })))
+}
+
+/// `mark_read` / `mark_unread` — one server call for all `mail_ids`.
+async fn tool_set_unread_status(
+    state: &McpState,
+    args: &Value,
+    unread: bool,
+) -> Result<String, String> {
+    let mails = resolve_mail_tuples(state, args).await?;
+    let n = mails.len();
+    state.backend.set_unread_status(mails, unread).await?;
+    Ok(pretty(&json!({
+        "ok": true,
+        "mails": n,
+        "action": if unread { "marked unread" } else { "marked read" },
     })))
 }
 
@@ -1858,6 +1905,17 @@ mod tests {
         assert!(apply.contains(&"remove_label".to_string()));
         assert!(!apply.contains(&"create_label".to_string()));
         assert!(!apply.contains(&"edit_label".to_string()));
+        assert!(!apply.contains(&"mark_read".to_string()));
+
+        let mark = tool_names(McpWrite {
+            mark_read: true,
+            ..Default::default()
+        });
+        assert!(mark.contains(&"mark_read".to_string()));
+        assert!(mark.contains(&"mark_unread".to_string()));
+        assert!(!mark.contains(&"add_label".to_string()));
+        assert!(!mark.contains(&"move_mail".to_string()));
+        assert!(!mark.contains(&"create_inbox_rule".to_string()));
 
         let create = tool_names(McpWrite {
             create_label: true,
@@ -1930,6 +1988,8 @@ mod tests {
         for (tool, flag) in [
             ("add_label", "apply_label"),
             ("remove_label", "apply_label"),
+            ("mark_read", "mark_read"),
+            ("mark_unread", "mark_read"),
             ("create_label", "create_label"),
             ("edit_label", "edit_label"),
             ("move_mail", "move"),
@@ -1953,10 +2013,13 @@ mod tests {
             r#move: true,
             inbox_rules: true,
             aliases: true,
+            mark_read: true,
         };
         for tool in [
             "add_label",
             "remove_label",
+            "mark_read",
+            "mark_unread",
             "create_label",
             "edit_label",
             "move_mail",

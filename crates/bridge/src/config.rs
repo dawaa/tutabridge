@@ -120,6 +120,10 @@ pub struct McpWrite {
     /// removed alias only bounces *new* inbound. Reading (`list_aliases`)
     /// is always on, like the other reads.
     pub aliases: bool,
+    /// Set the read/unread state of mails (`mark_read`, `mark_unread`).
+    /// Metadata-only and fully reversible; never touches content or
+    /// placement. Server-side, so every Tuta client reflects it.
+    pub mark_read: bool,
 }
 
 impl McpWrite {
@@ -131,6 +135,7 @@ impl McpWrite {
             || self.r#move
             || self.inbox_rules
             || self.aliases
+            || self.mark_read
     }
 }
 
@@ -425,6 +430,8 @@ mcp_permission = "full"
         assert!(!cfg.mcp_write.edit_label);
         assert!(!cfg.mcp_write.r#move);
         assert!(!cfg.mcp_write.inbox_rules);
+        assert!(!cfg.mcp_write.aliases);
+        assert!(!cfg.mcp_write.mark_read);
         assert!(!cfg.mcp_write.any_enabled());
     }
 
@@ -445,6 +452,8 @@ apply_label = true
         assert!(!cfg.mcp_write.edit_label);
         assert!(!cfg.mcp_write.r#move);
         assert!(!cfg.mcp_write.inbox_rules);
+        assert!(!cfg.mcp_write.aliases);
+        assert!(!cfg.mcp_write.mark_read);
         assert!(cfg.mcp_write.any_enabled());
     }
 
@@ -489,6 +498,10 @@ inbox_rules = true
             },
             McpWrite {
                 aliases: true,
+                ..Default::default()
+            },
+            McpWrite {
+                mark_read: true,
                 ..Default::default()
             },
         ] {
